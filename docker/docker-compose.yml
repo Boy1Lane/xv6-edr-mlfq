@@ -1,11 +1,8 @@
-version: '3.8'
-
 services:
   xv6-dev:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    container_name: xv6-edr-mlfq-dev
     volumes:
       - ..:/workspace
     stdin_open: true
@@ -16,7 +13,6 @@ services:
     build:
       context: ..
       dockerfile: docker/Dockerfile
-    container_name: xv6-edr-mlfq-test
     volumes:
       - ..:/workspace
-    command: python3 scripts/test-xv6.py usertests
+    command: sh -c "make test-unit && python3 scripts/test-xv6.py all"

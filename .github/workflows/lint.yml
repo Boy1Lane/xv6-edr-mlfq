@@ -8,7 +8,7 @@ on:
 
 jobs:
   code-style-check:
-    name: Codebase Formatting Audit
+    name: Codebase Formatting & Script Audit
     runs-on: ubuntu-24.04
 
     steps:
@@ -18,12 +18,12 @@ jobs:
       - name: Install clang-format
         run: |
           sudo rm -f /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*microsoft*
-          sudo apt-get update && sudo apt-get install -y clang-format
+          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-format python3
 
-      # Hard gate: only sources owned by this project (see `make fmt-check`).
-      # Vendored xv6 files keep their original K&R style and are excluded.
       - name: Check Formatting Standards
         run: make fmt-check
 
-      - name: Validate Generated Whitelist Script
-        run: bash -n scripts/gen-whitelist.sh
+      - name: Validate Shell & Python Scripts
+        run: |
+          bash -n scripts/gen-whitelist.sh
+          python3 -B -c "import ast, pathlib; ast.parse(pathlib.Path('scripts/test-xv6.py').read_text(encoding='utf-8'))"
