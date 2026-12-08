@@ -32,39 +32,52 @@ OBJS = \
   $K/plic.o \
   $K/virtio_disk.o
 
-# riscv64-unknown-elf- or riscv64-linux-gnu-
-# perhaps in /opt/riscv/bin
-#TOOLPREFIX = 
-
 # Try to infer the correct TOOLPREFIX if not set
 ifndef TOOLPREFIX
-TOOLPREFIX := $(shell if riscv64-unknown-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
+TOOLPREFIX := $(shell if riscv64-unknown-elf-objdump -i 2>&1 | grep -E 'elf64-(big|littleriscv)' >/dev/null 2>&1; \
 	then echo 'riscv64-unknown-elf-'; \
-	elif riscv64-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
+	elif riscv64-elf-objdump -i 2>&1 | grep -E 'elf64-(big|littleriscv)' >/dev/null 2>&1; \
 	then echo 'riscv64-elf-'; \
-	elif riscv64-none-elf-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
+	elif riscv64-none-elf-objdump -i 2>&1 | grep -E 'elf64-(big|littleriscv)' >/dev/null 2>&1; \
 	then echo 'riscv64-none-elf-'; \
-	elif riscv64-linux-gnu-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
+	elif riscv-none-elf-objdump -i 2>&1 | grep -E 'elf64-(big|littleriscv)' >/dev/null 2>&1; \
+	then echo 'riscv-none-elf-'; \
+	elif riscv64-linux-gnu-objdump -i 2>&1 | grep -E 'elf64-(big|littleriscv)' >/dev/null 2>&1; \
 	then echo 'riscv64-linux-gnu-'; \
-	elif riscv64-unknown-linux-gnu-objdump -i 2>&1 | grep 'elf64-big' >/dev/null 2>&1; \
+	elif riscv64-unknown-linux-gnu-objdump -i 2>&1 | grep -E 'elf64-(big|littleriscv)' >/dev/null 2>&1; \
 	then echo 'riscv64-unknown-linux-gnu-'; \
 	else echo "***" 1>&2; \
 	echo "*** Error: Couldn't find a riscv64 version of GCC/binutils." 1>&2; \
-	echo "*** To turn off this error, run 'gmake TOOLPREFIX= ...'." 1>&2; \
+	echo "*** To turn off this error, run 'make TOOLPREFIX= ...'." 1>&2; \
 	echo "***" 1>&2; exit 1; fi)
 endif
 
 QEMU = qemu-system-riscv64
-MIN_QEMU_VERSION = 7.2
+MIN_QEMU_MAJOR = 7
+MIN_QEMU_MINOR = 2
 
 CC = $(TOOLPREFIX)gcc
 AS = $(TOOLPREFIX)gas
 LD = $(TOOLPREFIX)ld
 OBJCOPY = $(TOOLPREFIX)objcopy
 OBJDUMP = $(TOOLPREFIX)objdump
+HOST_CC = gcc
+HOST_MACHINE := $(shell $(HOST_CC) -dumpmachine 2>/dev/null)
+ifneq (,$(findstring mingw,$(HOST_MACHINE)))
+MKFS = mkfs/mkfs.exe
+else ifneq (,$(findstring msys,$(HOST_MACHINE)))
+MKFS = mkfs/mkfs.exe
+else
+MKFS = mkfs/mkfs
+endif
+
+# Auto-detect zicsr/zifencei ISA extension requirement (GCC 12+ vs older toolchains)
+MARCH := $(shell if $(CC) -march=rv64gc_zicsr_zifencei -mabi=lp64d -E -x c /dev/null >/dev/null 2>&1; \
+	then echo 'rv64gc_zicsr_zifencei'; \
+	else echo 'rv64gc'; fi)
 
 CFLAGS = -Wall -Werror -Wno-unknown-attributes -O -fno-omit-frame-pointer -ggdb -gdwarf-2
-CFLAGS += -march=rv64gc
+CFLAGS += -march=$(MARCH) -mabi=lp64d
 CFLAGS += -MD
 CFLAGS += -mcmodel=medany
 CFLAGS += -ffreestanding
@@ -78,7 +91,7 @@ CFLAGS += -fno-builtin-printf -fno-builtin-fprintf -fno-builtin-vprintf
 CFLAGS += -I.
 CFLAGS += $(shell $(CC) -fno-stack-protector -E -x c /dev/null >/dev/null 2>&1 && echo -fno-stack-protector)
 
-# Disable PIE when possible (for Ubuntu 16.10 toolchain)
+# Disable PIE when possible
 ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]no-pie'),)
 CFLAGS += -fno-pie -no-pie
 endif
@@ -86,7 +99,7 @@ ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]nopie'),)
 CFLAGS += -fno-pie -nopie
 endif
 
-LDFLAGS = -z max-page-size=4096
+LDFLAGS = -m elf64lriscv -z max-page-size=4096
 
 $K/kernel: $(OBJS) $K/kernel.ld
 	$(LD) $(LDFLAGS) -T $K/kernel.ld -o $K/kernel $(OBJS)
@@ -94,7 +107,7 @@ $K/kernel: $(OBJS) $K/kernel.ld
 	$(OBJDUMP) -t $K/kernel | sed '1,/SYMBOL TABLE/d; s/ .* / /; /^$$/d' > $K/kernel.sym
 
 $K/%.o: $K/%.S
-	$(CC) -march=rv64gc -g -c -o $@ $<
+	$(CC) -march=$(MARCH) -mabi=lp64d -g -c -o $@ $<
 
 tags: $(OBJS)
 	etags kernel/*.S kernel/*.c
@@ -118,13 +131,12 @@ $U/_forktest: $U/forktest.o $(ULIB)
 	$(LD) $(LDFLAGS) -N -e main -Ttext 0 -o $U/_forktest $U/forktest.o $U/ulib.o $U/usys.o
 	$(OBJDUMP) -S $U/_forktest > $U/forktest.asm
 
-mkfs/mkfs: mkfs/mkfs.c $K/fs.h $K/param.h
-	gcc -Wno-unknown-attributes -I. -o mkfs/mkfs mkfs/mkfs.c
+$(MKFS): mkfs/mkfs.c $K/fs.h $K/param.h
+	$(HOST_CC) -Wall -Werror -Wno-unknown-attributes -I. -o $(MKFS) mkfs/mkfs.c
 
 # --- EDR hash-based whitelist (see scripts/gen-whitelist.sh) ---------------
-# kernel/whitelist.h is generated from the actual built binaries, so the
-# kernel verifies binary identity by SHA-256 at exec-time instead of by
-# spoofable file paths.
+# kernel/whitelist.h is generated from the actual built binaries and signed with
+# RFC 2104 HMAC-SHA256 so the kernel verifies binary identity at exec-time.
 WL_PROGS = $U/_init $U/_sh $U/_usertests $U/_forktest $U/_edr_daemon
 
 $K/whitelist.h: $(WL_PROGS) scripts/gen-whitelist.sh
@@ -133,10 +145,6 @@ $K/whitelist.h: $(WL_PROGS) scripts/gen-whitelist.sh
 $K/exec.o: $K/whitelist.h
 # ---------------------------------------------------------------------------
 
-# Prevent deletion of intermediate files, e.g. cat.o, after first build, so
-# that disk image changes after first build are persistent until clean.  More
-# details:
-# http://www.gnu.org/software/make/manual/html_node/Chained-Rules.html
 .PRECIOUS: %.o
 
 UPROGS=\
@@ -165,16 +173,22 @@ UPROGS=\
 	$U/_edr_daemon\
 	$U/_unquarantine\
 	$U/_bomb\
+	$U/_bomb_tree\
+	$U/_bomb_orphan\
 	$U/_edr_log\
 	$U/_pressure\
+	$U/_mlfq_gamer\
+	$U/_mlfq_aging\
+	$U/_spoof_test\
+	$U/_legit_load\
 	$U/_bench_rr\
 	$U/_bench_int\
 
 README: README.md
 	cp README.md README
 
-fs.img: mkfs/mkfs README $(UPROGS)
-	mkfs/mkfs fs.img README $(UPROGS)
+fs.img: $(MKFS) README $(UPROGS)
+	$(MKFS) fs.img README $(UPROGS)
 
 -include kernel/*.d user/*.d
 
@@ -182,9 +196,12 @@ clean:
 	rm -f *.tex *.dvi *.idx *.aux *.log *.ind *.ilg \
 	*/*.o */*.d */*.asm */*.sym \
 	$K/kernel fs.img README \
-	$K/whitelist.h .sched-mode \
-	$U/usys.S \
+	$K/whitelist.h .sched-mode .gdbinit \
+	$U/usys.S mkfs/mkfs mkfs/mkfs.exe \
+	tests/test_crypto tests/test_crypto.exe \
+	test-xv6.out \
 	$(UPROGS)
+	rm -rf scripts/__pycache__
 
 # try to generate a unique GDB port
 GDBPORT = $(shell expr `id -u` % 5000 + 25000)
@@ -193,8 +210,6 @@ QEMUGDB = $(shell if $(QEMU) -help | grep -q '^-gdb'; \
 	then echo "-gdb tcp::$(GDBPORT)"; \
 	else echo "-s -p $(GDBPORT)"; fi)
 ifndef CPUS
-# P2: EDR and MLFQ hot paths are now SMP-safe (p->lock + atomics).
-# Default to 3 harts to exercise multi-CPU paths; override with CPUS=1 if needed.
 CPUS := 3
 endif
 
@@ -203,18 +218,12 @@ QEMUOPTS += -global virtio-mmio.force-legacy=false
 QEMUOPTS += -drive file=fs.img,if=none,format=raw,id=x0
 QEMUOPTS += -device virtio-blk-device,drive=x0,bus=virtio-mmio-bus.0
 
-# Scheduler mode: pass SCHED_MODE=1 (make qemu-rr does this for you) to build
-# the Round-Robin baseline used by benchmarks. We must APPEND to CFLAGS here
-# instead of overriding CFLAGS on the command line: a recursive assignment like
-# make qemu CFLAGS="$(CFLAGS) -D..." makes CFLAGS reference itself and GNU make
-# aborts with "Recursive variable 'CFLAGS' references itself".
+# Scheduler mode: 0 = MLFQ (default), 1 = Round-Robin baseline.
+SCHED_MODE ?= 0
 ifeq ($(SCHED_MODE),1)
 CFLAGS += -DSCHED_MODE=1
 endif
 
-# Scheduler-mode stamp: when SCHED_MODE changes the stamp is rewritten, and
-# because every kernel object depends on it, all objects recompile for the new
-# mode. When the mode is stable the stamp keeps its mtime and nothing churns.
 .PHONY: sched-force
 sched-force:
 	@if [ "$$(cat .sched-mode 2>/dev/null)" != "$(SCHED_MODE)" ]; then \
@@ -230,8 +239,6 @@ $(OBJS): .sched-mode
 qemu: check-qemu-version $K/kernel fs.img
 	$(QEMU) $(QEMUOPTS)
 
-# Build và chạy với Round Robin scheduler (cho benchmark comparison).
-# Đổi SCHED_MODE tự động buộc recompile toàn bộ kernel objects.
 qemu-rr:
 	$(MAKE) qemu SCHED_MODE=1
 
@@ -245,14 +252,16 @@ qemu-gdb: $K/kernel .gdbinit fs.img
 print-gdbport:
 	@echo $(GDBPORT)
 
-QEMU_VERSION := $(shell $(QEMU) --version | head -n 1 | sed -E 's/^QEMU emulator version ([0-9]+\.[0-9]+)\..*/\1/')
-# Dùng awk thay cho bc (bc không có sẵn trong Docker image). awk so sánh được số thập phân.
 check-qemu-version:
-	@if ! $(QEMU) --version | awk 'BEGIN { min = $(MIN_QEMU_VERSION) + 0 } \
-		match($$0, /version [0-9]+(\.[0-9]+)*/) { \
-			v = substr($$0, RSTART + 8, RLENGTH - 8) + 0; \
-			if (v < min) { printf "ERROR: Need qemu version >= %s (found: %s)\n", min, v; exit 1 } \
-		}'; then \
+	@if ! $(QEMU) --version | awk 'BEGIN { min_maj = $(MIN_QEMU_MAJOR) + 0; min_min = $(MIN_QEMU_MINOR) + 0; ok = 0 } \
+		match($$0, /version [0-9]+\.[0-9]+/) { \
+			s = substr($$0, RSTART + 8, RLENGTH - 8); \
+			split(s, parts, "."); \
+			maj = parts[1] + 0; min = parts[2] + 0; \
+			if (maj > min_maj || (maj == min_maj && min >= min_min)) { ok = 1 } \
+			else { printf "ERROR: Need qemu version >= %d.%d (found: %s)\n", min_maj, min_min, s; exit 1 } \
+		} \
+		END { if (!ok) { print "ERROR: Unable to parse qemu version"; exit 1 } }'; then \
 		exit 1; \
 	fi
 
@@ -260,35 +269,51 @@ check-qemu-version:
 # Helper & DevX Targets
 # ==============================================================================
 
-.PHONY: help test test-usertests test-edr test-mlfq test-benchmark test-false-positive test-unquarantine test-global-pressure test-persistent-log fmt fmt-check docker-build docker-test
+.PHONY: help test test-unit test-usertests test-edr test-evasion test-security \
+        test-mlfq test-benchmark test-false-positive test-unquarantine \
+        test-global-pressure test-persistent-log fmt fmt-check docker-build docker-test
 
 help:
-	@echo "xv6-edr-mlfq DevX Build System"
+	@echo "xv6-edr-mlfq Build & Verification Targets"
 	@echo "Usage:"
-	@echo "  make qemu             Build and boot xv6 with MLFQ Scheduler"
-	@echo "  make qemu-rr          Build and boot xv6 with Round-Robin Scheduler (for benchmarking)"
-	@echo "  make test             Run full automated Python test suite"
-	@echo "  make test-usertests   Run core xv6 usertests"
-	@echo "  make test-edr         Run EDR security subsystem tests"
-	@echo "  make test-mlfq        Run MLFQ scheduler priority demotion tests"
-	@echo "  make test-unquarantine Run admin-release flow tests"
+	@echo "  make qemu                 Build and boot xv6 with MLFQ Scheduler (-smp $(CPUS))"
+	@echo "  make qemu-rr              Build and boot xv6 with Round-Robin Baseline"
+	@echo "  make test                 Run host crypto unit tests + full QEMU suite"
+	@echo "  make test-unit            Run host C unit tests for SHA-256 & HMAC-SHA256"
+	@echo "  make test-usertests       Run quick core xv6 usertests"
+	@echo "  make test-edr             Run EDR fork-bomb detection & quarantine test"
+	@echo "  make test-evasion         Run binary-tree & orphan fork-bomb evasion tests"
+	@echo "  make test-security        Run privilege, daemon, log-tamper & spoof tests"
+	@echo "  make test-mlfq            Run MLFQ demotion, anti-gaming, and aging tests"
+	@echo "  make test-false-positive  Run legitimate workload false-positive tests"
+	@echo "  make test-unquarantine    Run hold-mode + admin release flow tests"
 	@echo "  make test-global-pressure Run global PID-pressure limiter tests"
-	@echo "  make test-persistent-log Run persistent EDR log tests"
-	@echo "  make test-benchmark   Run MLFQ vs Round Robin performance comparison"
-	@echo "  make fmt              Format owned C sources using clang-format"
-	@echo "  make fmt-check        Verify formatting of owned C sources (CI gate)"
-	@echo "  make docker-build     Build Docker image locally"
-	@echo "  make docker-test      Run full test suite inside Docker container"
-	@echo "  make clean            Clean all build artifacts"
+	@echo "  make test-persistent-log  Run persistent /edr.log + reboot survival tests"
+	@echo "  make test-benchmark       Run MLFQ vs Round-Robin benchmark (5 runs/cell)"
+	@echo "  make fmt                  Format project-owned C/H sources"
+	@echo "  make fmt-check            Verify formatting of project-owned sources"
+	@echo "  make docker-build         Build Docker environment locally"
+	@echo "  make docker-test          Run unit + QEMU test suite inside Docker"
+	@echo "  make clean                Remove build artifacts"
 
-test:
-	python3 scripts/test-xv6.py usertests
+test-unit:
+	$(HOST_CC) -Wall -Werror -O2 -I. -o tests/test_crypto tests/test_crypto.c kernel/sha256.c
+	./tests/test_crypto
+
+test: test-unit
+	python3 scripts/test-xv6.py all
 
 test-usertests:
 	python3 scripts/test-xv6.py -q usertests
 
 test-edr:
 	python3 scripts/test-xv6.py edr
+
+test-evasion:
+	python3 scripts/test-xv6.py edr_evasion
+
+test-security:
+	python3 scripts/test-xv6.py security
 
 test-mlfq:
 	python3 scripts/test-xv6.py mlfq
@@ -308,10 +333,29 @@ test-global-pressure:
 test-persistent-log:
 	python3 scripts/test-xv6.py persistent_log
 
-# Only sources owned by this project are formatted - vendored xv6 files keep
-# their original K&R style. These four files follow the repo .clang-format
-# (LLVM, Attach) so `make fmt-check` is a real CI gate.
-FMT_FILES = kernel/sha256.c user/edr_daemon.c user/ps_monitor.c user/unquarantine.c
+# All project-owned C/H files (vendored xv6 files retain original K&R style).
+FMT_FILES = \
+	kernel/edr.c \
+	kernel/sha256.c \
+	kernel/sha256.h \
+	kernel/pstat.h \
+	user/edr_daemon.c \
+	user/ps_monitor.c \
+	user/unquarantine.c \
+	user/edr_log.c \
+	user/bomb.c \
+	user/bomb_tree.c \
+	user/bomb_orphan.c \
+	user/mlfq_gamer.c \
+	user/mlfq_aging.c \
+	user/spoof_test.c \
+	user/legit_load.c \
+	user/pressure.c \
+	user/cpuload.c \
+	user/multitest.c \
+	user/bench_rr.c \
+	user/bench_int.c \
+	tests/test_crypto.c
 
 fmt:
 	clang-format -i $(FMT_FILES)
@@ -323,5 +367,4 @@ docker-build:
 	docker compose -f docker/docker-compose.yml build
 
 docker-test:
-	docker compose -f docker/docker-compose.yml run xv6-test
-
+	docker compose -f docker/docker-compose.yml run --rm xv6-test
