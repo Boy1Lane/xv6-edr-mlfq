@@ -23,7 +23,6 @@ int dup(int);
 int getpid(void);
 char* sys_sbrk(int,int);
 int sleep(int);
-int pause(int);
 int uptime(void);
 
 // ulib.c
@@ -52,6 +51,6 @@ void free(void*);
 struct p_info;
 int proc_info(struct p_info*);
 struct alert_entry;
-// Pop tối đa max cảnh báo vào buf; trả về số cảnh báo đã pop.
 int get_security_alerts(struct alert_entry*, int max);
 int unquarantine(int pid);
+int edr_ctl(int cmd, int arg);

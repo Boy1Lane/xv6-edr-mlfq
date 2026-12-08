@@ -45,3 +45,4 @@ entry("uptime");
 entry("proc_info");
 entry("get_security_alerts");
 entry("unquarantine");
+entry("edr_ctl");

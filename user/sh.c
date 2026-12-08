@@ -1,6 +1,7 @@
 // Shell.
 
 #include "kernel/types.h"
+#include "kernel/param.h"
 #include "user/user.h"
 #include "kernel/fcntl.h"
 
@@ -142,6 +143,18 @@ getcmd(char *buf, int nbuf)
   return 0;
 }
 
+static char *
+trimarg(char *s)
+{
+  int len = strlen(s);
+  while(len > 0 && (s[len - 1] == '\n' || s[len - 1] == '\r' ||
+                    s[len - 1] == ' ' || s[len - 1] == '\t'))
+    s[--len] = 0;
+  while(*s == ' ' || *s == '\t')
+    s++;
+  return s;
+}
+
 int
 main(void)
 {
@@ -168,6 +181,27 @@ main(void)
       cmd[strlen(cmd)-1] = 0;  // chop \n
       if(chdir(cmd+3) < 0)
         fprintf(2, "cannot cd %s\n", cmd+3);
+    } else if(memcmp(cmd, "edr-release ", 12) == 0){
+      int pid = atoi(trimarg(cmd + 12));
+      if(unquarantine(pid) == 0)
+        printf("unquarantine: pid %d released\n", pid);
+      else
+        printf("unquarantine: pid %d denied or not found\n", pid);
+    } else if(memcmp(cmd, "edr-mode ", 9) == 0){
+      char *mode = trimarg(cmd + 9);
+      if(strcmp(mode, "enforce") == 0){
+        if(edr_ctl(EDR_CTL_SET_MODE, EDR_POLICY_ENFORCE) == 0)
+          printf("edr-mode: enforce\n");
+        else
+          printf("edr-mode: denied\n");
+      } else if(strcmp(mode, "hold") == 0){
+        if(edr_ctl(EDR_CTL_SET_MODE, EDR_POLICY_HOLD_ONLY) == 0)
+          printf("edr-mode: hold\n");
+        else
+          printf("edr-mode: denied\n");
+      } else {
+        fprintf(2, "usage: edr-mode <enforce|hold>\n");
+      }
     } else {
       if(fork1() == 0)
         runcmd(parsecmd(cmd));
