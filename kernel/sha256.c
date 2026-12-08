@@ -1,10 +1,7 @@
-// SHA-256 (FIPS 180-4), freestanding implementation for the xv6 kernel.
-// No libc dependency: operates on uint32/uint64/uint8 from types.h.
-// Used by the EDR subsystem to verify binary identity at exec-time.
+// Freestanding SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104).
+// Self-contained: requires only types.h and sha256.h.
 
 #include "types.h"
-#include "riscv.h"
-#include "defs.h"
 #include "sha256.h"
 
 #define ROTR(x, n) (((x) >> (n)) | ((x) << (32 - (n))))
@@ -25,6 +22,17 @@ static const uint32 k[64] = {
     0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 };
+
+static void sha256_zero(void *ptr, uint len) {
+  volatile uint8 *p = (volatile uint8 *)ptr;
+  for (uint i = 0; i < len; i++)
+    p[i] = 0;
+}
+
+static void sha256_copy(uint8 *dst, const uint8 *src, uint len) {
+  for (uint i = 0; i < len; i++)
+    dst[i] = src[i];
+}
 
 static void sha256_transform(sha256_ctx *ctx, const uint8 data[64]) {
   uint32 m[64];
@@ -83,15 +91,37 @@ void sha256_init(sha256_ctx *ctx) {
 }
 
 void sha256_update(sha256_ctx *ctx, const void *vdata, uint len) {
-  const uint8 *data = vdata;
+  const uint8 *data = (const uint8 *)vdata;
 
-  for (uint i = 0; i < len; i++) {
-    ctx->data[ctx->datalen++] = data[i];
-    if (ctx->datalen == 64) {
+  if (len == 0)
+    return;
+
+  if (ctx->datalen > 0) {
+    uint space = 64 - ctx->datalen;
+    if (len >= space) {
+      sha256_copy(ctx->data + ctx->datalen, data, space);
       sha256_transform(ctx, ctx->data);
       ctx->bitlen += 512;
       ctx->datalen = 0;
+      data += space;
+      len -= space;
+    } else {
+      sha256_copy(ctx->data + ctx->datalen, data, len);
+      ctx->datalen += len;
+      return;
     }
+  }
+
+  while (len >= 64) {
+    sha256_transform(ctx, data);
+    ctx->bitlen += 512;
+    data += 64;
+    len -= 64;
+  }
+
+  if (len > 0) {
+    sha256_copy(ctx->data, data, len);
+    ctx->datalen = len;
   }
 }
 
@@ -108,10 +138,11 @@ void sha256_final(sha256_ctx *ctx, uint8 out[32]) {
     while (i < 64)
       ctx->data[i++] = 0x00;
     sha256_transform(ctx, ctx->data);
-    memset(ctx->data, 0, 56);
+    for (uint z = 0; z < 56; z++)
+      ctx->data[z] = 0x00;
   }
 
-  ctx->bitlen += ctx->datalen * 8;
+  ctx->bitlen += (uint64)ctx->datalen * 8;
   for (int j = 0; j < 8; j++)
     ctx->data[63 - j] = (uint8)(ctx->bitlen >> (j * 8));
   sha256_transform(ctx, ctx->data);
@@ -120,4 +151,53 @@ void sha256_final(sha256_ctx *ctx, uint8 out[32]) {
     for (i = 0; i < 8; i++)
       out[i * 4 + j] = (uint8)(ctx->state[i] >> (24 - j * 8));
   }
+
+  sha256_zero(ctx, sizeof(*ctx));
+}
+
+void hmac_sha256(const void *key, uint keylen, const void *msg, uint msglen, uint8 out[32]) {
+  uint8 k_pad[64];
+  uint8 ipad[64];
+  uint8 opad[64];
+  uint8 inner_hash[32];
+  sha256_ctx ctx;
+
+  sha256_zero(k_pad, sizeof(k_pad));
+  if (keylen > 64) {
+    sha256_init(&ctx);
+    sha256_update(&ctx, key, keylen);
+    sha256_final(&ctx, k_pad);
+  } else if (keylen > 0) {
+    sha256_copy(k_pad, (const uint8 *)key, keylen);
+  }
+
+  for (uint i = 0; i < 64; i++) {
+    ipad[i] = k_pad[i] ^ 0x36;
+    opad[i] = k_pad[i] ^ 0x5c;
+  }
+
+  sha256_init(&ctx);
+  sha256_update(&ctx, ipad, sizeof(ipad));
+  sha256_update(&ctx, msg, msglen);
+  sha256_final(&ctx, inner_hash);
+
+  sha256_init(&ctx);
+  sha256_update(&ctx, opad, sizeof(opad));
+  sha256_update(&ctx, inner_hash, sizeof(inner_hash));
+  sha256_final(&ctx, out);
+
+  sha256_zero(k_pad, sizeof(k_pad));
+  sha256_zero(ipad, sizeof(ipad));
+  sha256_zero(opad, sizeof(opad));
+  sha256_zero(inner_hash, sizeof(inner_hash));
+}
+
+int ct_memcmp(const void *a, const void *b, uint len) {
+  const volatile uint8 *pa = (const volatile uint8 *)a;
+  const volatile uint8 *pb = (const volatile uint8 *)b;
+  uint8 diff = 0;
+
+  for (uint i = 0; i < len; i++)
+    diff |= (uint8)(pa[i] ^ pb[i]);
+  return diff != 0;
 }
