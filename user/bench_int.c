@@ -1,29 +1,25 @@
 // user/bench_int.c
-// Benchmark: do thoi gian phan hoi trung binh cua tien trinh tuong tac
-// (sleep lam gia lap I/O wait) KHI CO background CPU-bound load, de so sanh
-// MLFQ (uu tien tuong tac) vs Round Robin (xen kei quantum).
-// In ra "INTERACTIVE_DONE response_ticks=<so> avg=<so>".
+// Benchmark: measure interactive task wakeup response & dispatch latency
+// under SMP CPU-bound contention (6 background workers across 3 harts).
 
 #include "kernel/types.h"
 #include "user/user.h"
 
-#define ITERATIONS 10
-#define LOAD_WORKERS 2
+#define ITERATIONS 15
+#define LOAD_WORKERS 6
+#define SLEEP_TICKS 2
 
-static void
-load_worker(void)
-{
-  // Vong lap CPU-bound vo han: dai dien cho tien trinh chiem CPU.
+static void load_worker(void) {
   volatile int x = 0;
-  for(;;)
+  for (;;)
     x++;
 }
 
 int main(void) {
-  int total = 0;
+  int total_resp = 0;
+  int total_lat = 0;
   int pids[LOAD_WORKERS];
 
-  // Tao contention: cac worker nay canh tranh CPU voi tien trinh do.
   for (int i = 0; i < LOAD_WORKERS; i++) {
     int pid = fork();
     if (pid == 0)
@@ -31,19 +27,31 @@ int main(void) {
     pids[i] = pid;
   }
 
+  // Let background workers start and settle into CPU contention.
+  sleep(2);
+
   for (int i = 0; i < ITERATIONS; i++) {
     int t1 = uptime();
-    sleep(2);           // Gia lap I/O wait
+    sleep(SLEEP_TICKS);
     int t2 = uptime();
-    total += (t2 - t1);
+    int resp = t2 - t1;
+    int lat = resp - SLEEP_TICKS;
+    if (lat < 0)
+      lat = 0;
+    total_resp += resp;
+    total_lat += lat;
   }
 
-  // Don dep loaders de moi lan chay doc lap voi nhau.
-  for (int i = 0; i < LOAD_WORKERS; i++)
+  for (int i = 0; i < LOAD_WORKERS; i++) {
     if (pids[i] > 0)
       kill(pids[i]);
+  }
+  for (int i = 0; i < LOAD_WORKERS; i++) {
+    if (pids[i] > 0)
+      wait(0);
+  }
 
-  printf("INTERACTIVE_DONE response_ticks=%d avg=%d\n",
-         total, total / ITERATIONS);
+  printf("INTERACTIVE_DONE response_ticks=%d latency_ticks=%d avg_x10=%d\n", total_resp, total_lat,
+         (total_resp * 10) / ITERATIONS);
   exit(0);
 }

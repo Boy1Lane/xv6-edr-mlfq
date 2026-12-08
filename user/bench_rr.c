@@ -1,13 +1,13 @@
 // user/bench_rr.c
-// Benchmark: đo tổng thời gian hoàn thành N tiến trình CPU-bound.
-// Kết quả: in ra "BENCH_DONE total_ticks=<số>"
-// Dùng để so sánh MLFQ vs RR overhead.
+// Benchmark: measure total ticks to complete N CPU-bound workers.
+// Output: "BENCH_DONE total_ticks=<value>"
+// Used to compare MLFQ vs Round-Robin throughput overhead.
 
 #include "kernel/types.h"
 #include "user/user.h"
 
 #define NUM_WORKERS 4
-#define WORK_UNITS  200000000  // đủ lớn để mỗi worker chiếm nhiều tick
+#define WORK_UNITS 200000000 // Enough CPU work for multiple scheduling ticks
 
 int main(void) {
   int start = uptime();
@@ -15,14 +15,15 @@ int main(void) {
   for (int i = 0; i < NUM_WORKERS; i++) {
     int pid = fork();
     if (pid == 0) {
-      // Worker: vòng lặp CPU-bound thuần túy
+      // Worker: pure CPU-bound loop
       volatile int x = 0;
-      for (int j = 0; j < WORK_UNITS; j++) x += j;
+      for (int j = 0; j < WORK_UNITS; j++)
+        x += j;
       exit(0);
     }
   }
 
-  // Parent: chờ tất cả workers
+  // Parent: wait for all workers
   for (int i = 0; i < NUM_WORKERS; i++)
     wait(0);
 

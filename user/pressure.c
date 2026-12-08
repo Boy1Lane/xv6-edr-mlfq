@@ -3,68 +3,58 @@
 #include "kernel/fcntl.h"
 #include "user/user.h"
 
-int
-main(void)
-{
-  printf("global_pressure: distributed bomb (8x6 leaves)\n");
-  int intermediates = 0;
-  // Create 8 intermediate parents, each spawns 6 leaves then exits.
-  // Leaves are reparented to init, so the original parent's tree stays
-  // small (<16) but system-wide live count exceeds global threshold (48).
-  for(int i = 0; i < 8; i++){
+// Multi-lineage distributed PID-pressure test:
+//   `pressure worker`: spawns 11 children in paced batches (4 + 4 + 3 with
+//   sleep(10) between batches) so a single lineage stays under both Tier-1
+//   fork-rate (6 in 8 ticks) and Tier-2 lineage volume (16).
+//   `pressure` (default probe): attempts a single fork and asserts denial by
+//   the Tier-3 global PID-pressure limiter when >= 48 processes are live.
+static void run_worker(void) {
+  int pids[11];
+  int count = 0;
+
+  for (int i = 0; i < 11; i++) {
+    if (i > 0 && (i % 4) == 0)
+      sleep(10);
     int pid = fork();
-    if(pid < 0){
-      printf("global_pressure: intermediate fork denied at i=%d\n", i);
+    if (pid < 0)
       break;
-    }
-    if(pid == 0){
-      for(int j = 0; j < 6; j++){
-        int p2 = fork();
-        if(p2 < 0){
-          // leaf fork denied – exit silently to avoid SMP console interleaving
-          exit(1);
-        }
-        if(p2 == 0){
-          sleep(300);
-          exit(0);
-        }
-      }
-      // Intermediate exits quickly so leaves are reparented to init
+    if (pid == 0) {
+      sleep(80);
       exit(0);
     }
-    intermediates++;
+    pids[count++] = pid;
   }
-  // Give leaves time to be born and reparented
-  sleep(30);
-  int live_estimate = intermediates * 6;
-  printf("global_pressure: intermediates=%d leaves~%d\n", intermediates, live_estimate);
-  // Now try to fork one more child – should be denied by global limiter
-  int pid = fork();
-  if(pid < 0){
-    printf("global_pressure: final fork denied as expected\n");
-    printf("GLOBAL_PRESSURE_LIMITED\n");
-    int fd = open("pressure_limited", O_CREATE|O_WRONLY);
-    if(fd >= 0){ write(fd, "LIMITED\n", 8); close(fd); }
-  } else if(pid == 0){
-    sleep(50);
-    exit(0);
-  } else {
-    printf("global_pressure: final fork succeeded (live=%d)\n", live_estimate);
-    // Check live count directly via threshold: if we got here, limiter didn't trigger
-    // but maybe live count was just under threshold due to timing
-    if(live_estimate >= 40){
-      printf("GLOBAL_PRESSURE_NOT_LIMITED\n");
-    } else {
-      printf("GLOBAL_PRESSURE_LIMITED\n");
-      int fd = open("pressure_limited", O_CREATE|O_WRONLY);
-      if(fd >= 0){ write(fd, "LIMITED\n", 8); close(fd); }
-    }
+
+  sleep(80);
+  for (int i = 0; i < count; i++)
+    kill(pids[i]);
+  for (int i = 0; i < count; i++)
     wait(0);
-  }
-  // Cleanup: wait for intermediates (they already exited, but reap)
-  while(wait(0) != -1)
-    ;
-  // Leaves are children of init now, we can't wait for them; just report
-  printf("GLOBAL_PRESSURE_DONE\n");
   exit(0);
+}
+
+int main(int argc, char *argv[]) {
+  if (argc >= 2 && strcmp(argv[1], "worker") == 0) {
+    run_worker();
+  }
+
+  int pid = fork();
+  if (pid < 0) {
+    int fd = open("pressure_limited", O_CREATE | O_WRONLY);
+    if (fd >= 0) {
+      write(fd, "PASS\n", 5);
+      close(fd);
+    }
+    printf("GLOBAL_PRESSURE_PASS\n");
+    exit(0);
+  }
+
+  if (pid == 0) {
+    sleep(5);
+    exit(0);
+  }
+  wait(0);
+  printf("GLOBAL_PRESSURE_FAIL\n");
+  exit(1);
 }

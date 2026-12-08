@@ -4,14 +4,13 @@
 
 int main() {
   int i = 0;
-  printf("CPULOAD: Dang chay vong lap vo han de chiem CPU...\n");
-  
-  // Vòng lặp vô tận thực hiện tính toán để đốt cháy CPU
-  // Mục tiêu: Dùng hết Quantum để bị hạ Priority
-  while(1) {
+  printf("CPULOAD: Running infinite CPU-bound loop...\n");
+
+  // Burn CPU continuously so the scheduler demotes priority through MLFQ levels
+  while (1) {
     i++;
-    if (i == 100000000) { // Reset để tránh tràn số, không quan trọng
-        i = 0; 
+    if (i == 100000000) {
+      i = 0;
     }
   }
   exit(0);
