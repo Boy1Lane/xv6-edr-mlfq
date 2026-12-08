@@ -1,189 +1,152 @@
-# 🛡️ xv6-edr-mlfq: Secure & High-Performance RISC-V Operating System Kernel
+# `xv6-edr-mlfq`: Cycle-Accurate MLFQ Scheduler & Lineage-Aware Kernel EDR for RISC-V
 
-[![Build & Test Verification](https://github.com/Boy1Lane/xv6-edr-mlfq/actions/workflows/ci.yml/badge.svg)](https://github.com/Boy1Lane/xv6-edr-mlfq/actions/workflows/ci.yml)
+[![CI Build & Test Verification](https://github.com/Boy1Lane/xv6-edr-mlfq/actions/workflows/ci.yml/badge.svg)](https://github.com/Boy1Lane/xv6-edr-mlfq/actions/workflows/ci.yml)
+[![Code Quality & Style Check](https://github.com/Boy1Lane/xv6-edr-mlfq/actions/workflows/lint.yml/badge.svg)](https://github.com/Boy1Lane/xv6-edr-mlfq/actions/workflows/lint.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Architecture: RISC-V 64](https://img.shields.io/badge/Architecture-RISC--V%2064bit-blue.svg)](https://riscv.org/)
-[![Scheduler: MLFQ](https://img.shields.io/badge/Scheduler-MLFQ%20(Anti--Gaming)-green.svg)]()
-[![Security: EDR Subsystem](https://img.shields.io/badge/Security-EDR%20Quarantine-red.svg)]()
 
-> **xv6-edr-mlfq** is an advanced, production-standard extension of MIT's **xv6 RISC-V Operating System Kernel**. It integrates a **3-Queue Multi-Level Feedback Queue (MLFQ) CPU Scheduler** alongside an **Endpoint Detection and Response (EDR) Security Subsystem** featuring real-time telemetry, automated anomaly mitigation, and process tree quarantine isolation.
+**xv6-edr-mlfq** is a systems and kernel-security research extension of MIT's **xv6 RISC-V** teaching operating system. It replaces the default round-robin scheduler with an SMP-safe, cycle-accurate **3-level Multi-Level Feedback Queue (MLFQ)** and integrates an in-kernel **Endpoint Detection and Response (EDR)** subsystem featuring lineage-based fork-bomb containment, boot-verified **HMAC-SHA256** binary identity, tamper-resistant persistent logging, and an isolated userland response daemon.
 
 ---
 
-## 🔬 Core Architecture Overview
+## Core Architecture
 
 ```mermaid
 graph TD
-    subgraph "Userland Space"
-        Daemon["edr_daemon (Agent PID 2)"]
-        Monitor["ps_monitor (CLI Tool)"]
-        Workload["User Applications / Workloads"]
+    subgraph "User Space"
+        Daemon["edr_daemon (Singleton edr_trusted, PID 2)"]
+        Shell["Root Console sh (edr_admin built-ins)"]
+        Monitor["ps_monitor (CLI Snapshot / Live Poll)"]
+        Workloads["User Processes (Untrusted Lineages)"]
+        LogFile["/edr.log & /edr.log.1 (Inode-Protected)"]
     end
 
-    subgraph "Kernel Space (xv6)"
-        subgraph "MLFQ CPU Scheduler"
-            Q0["Priority Queue 0 (Quantum: 1 tick)"]
-            Q1["Priority Queue 1 (Quantum: 4 ticks)"]
-            Q2["Priority Queue 2 (Quantum: 8 ticks, RR)"]
+    subgraph "Kernel Space (RISC-V Sv39 SMP)"
+        subgraph "MLFQ Scheduler"
+            Q0["Queue 0 (Quantum: 1 tick)"]
+            Q1["Queue 1 (Quantum: 4 ticks)"]
+            Q2["Queue 2 (Quantum: 8 ticks, RR)"]
+            Cycle["r_time() Anti-Gaming + CPU-0 Aging"]
         end
 
-        subgraph "EDR Security Subsystem"
-            Telemetry["Telemetry Engine (Fork Count & Tree Volume)"]
-            RingBuf["Thread-Safe Alert Ring Buffer"]
-            Quarantine["Process Quarantine & Propagation Engine"]
+        subgraph "EDR & Integrity Engine"
+            HMAC["Exec SHA-256 + Boot HMAC-SHA256 Whitelist"]
+            Detectors["3-Tier Detector (Fork Rate / Lineage / Global Pressure)"]
+            RingBuf["Blocking Sequence Ring Buffer (alert_lock + alert_read_lock)"]
+            Contain["Lineage Quarantine & Watchdog Sweep"]
         end
     end
 
-    Workload -->|Fork / Exec| Telemetry
-    Telemetry -->|Anomalous Threshold Exceeded| Quarantine
-    Telemetry -->|Push Event Alert| RingBuf
+    Workloads -->|fork / exec| Detectors
+    Workloads -->|exec ELF| HMAC
+    Detectors -->|Threshold Exceeded| Contain
+    Detectors -->|Push Alert| RingBuf
     RingBuf -->|sys_get_security_alerts| Daemon
-    Quarantine -->|Isolate PID & Descendants| Workload
+    Daemon -->|O_APPEND + Rotate| LogFile
+    Shell -->|sys_edr_ctl / sys_unquarantine| Contain
     Monitor -->|sys_proc_info| Q0
 ```
 
 ---
 
-## ✨ Key Features
+## Key Capabilities
 
-### ⚡ 1. Multi-Level Feedback Queue (MLFQ) CPU Scheduler
-* **3-Level Queue Architecture**:
-  * **Queue 0 (Highest)**: Quantum = 1 tick (Interactive priority).
-  * **Queue 1 (Medium)**: Quantum = 4 ticks.
-  * **Queue 2 (Lowest)**: Quantum = 8 ticks (Round-Robin fallback).
-* **Anti-Gaming Mechanism**: Measures cumulative CPU execution time per time-slice to prevent I/O exploitation.
-* **Starvation Prevention (Aging)**: Promotes process priority periodically to prevent starvation of CPU-bound tasks.
-* **SMP-Safe (P2)**: `mlfq_tick()`/`has_higher_priority()` hold `p->lock`/`tickslock`; verified with `-smp 3`.
-* **Round-Robin Baseline Toggle**: Supports comparative benchmarking via compilation flag (`-DSCHED_MODE=1`).
+### 1. Multi-Level Feedback Queue (MLFQ) CPU Scheduler
+* **3 Priority Queues**: Queue 0 (`1` tick), Queue 1 (`4` ticks), Queue 2 (`8` ticks), with per-CPU round-robin scan cursors (`rr_cursor[]`).
+* **Cycle-Accurate Anti-Gaming**: Tracks RISC-V `rdtime` execution cycles (`run_cycles`) across both `mlfq_tick()` and `sched()` context switches, defeating workloads that `sleep(1)` or `yield()` just before timer interrupts.
+* **Preemption & Anti-Starvation Aging**: `has_higher_priority()` triggers immediate preemption (ignoring quarantined tasks), while CPU 0 runs `promote_all()` every `100` ticks inside `clockintr()`.
+* **Compile-Time Round-Robin Baseline**: Supports reproducible A/B benchmarking via `SCHED_MODE=1` (`make qemu-rr`).
 
-### 🛡️ 2. Endpoint Detection and Response (EDR) Security Subsystem
-* **Real-time Telemetry Engine**: Monitors process tree creation (`is_descendant`), process volume, and fork rate anomalies.
-* **Spinlock-Guarded Telemetry Ring Buffer**: Decoupled kernel-to-userland event streaming, protected by a dedicated `alert_lock` with drop accounting (`alerts_dropped`) on overflow.
-* **SHA-256 Binary Identity Whitelist (Signed, P2)**: Whitelist/trust privileges are bound to the *content hash* of the binary at exec-time, plus a build-time HMAC signature (`wl_signature`) verified at boot (`whitelist_verify()`).
-* **Adaptive Anomaly Threshold**: The fork-rate detection window widens with an exponential moving average of system-wide fork activity, suppressing false positives under legitimately busy workloads.
-* **Global PID-Pressure Limiter (P2)**: System-wide live-process count (`count_live_processes()`) denies new forks (returns -1) with `EDR_REASON_GLOBAL_PRESSURE` and sets `is_sandboxed = 1 (WARN (1), không deschedule, alert 1 lần)` (`kernel/sysproc.c:66-76`) để `user/pressure.c` vẫn runnable và in `GLOBAL_PRESSURE_LIMITED`.
-* **Persistent Alert Log (P2)**: Every alert is appended to `/edr.log` via `O_APPEND` for post-mortem forensics (`cat /edr.log` / `edr_log`).
-* **Automated Anomaly Mitigation & Quarantine**:
-  * Automatically sandbox/quarantine anomalous process trees (root + all descendants) with `is_sandboxed = 2 (QUARANTINED (2))`.
-  * Quarantined processes are descheduled and their sensitive system calls (`fork`, `exec`, `sbrk`) are rejected with `-1`.
-  * Trusted admin release via `sys_unquarantine` (daemon-only); kernel-side timeout force-releases quarantined processes even if the daemon dies.
-* **SMP-Safe (P2)**: All hot paths use `p->lock`/`tickslock`/`edr_global_lock` + atomics; default `-smp 3`, CI stress-tested.
-* **False-Positive Resistant**: Verified under heavy legitimate I/O workloads (`stressfs`).
+### 2. Endpoint Detection & Response (EDR) Subsystem
+* **Boot-Verified HMAC-SHA256 Binary Whitelist**: `scripts/gen-whitelist.sh` hashes built executables and signs the table with RFC 2104 HMAC-SHA256; `main()` verifies the signature fail-closed (`panic()` on mismatch) and `kexec()` hashes ELF inodes under `ilock(ip)` to prevent TOCTOU swaps.
+* **Privilege Separation (No Confused Deputy)**: `edr_trusted` is restricted to a singleton `/edr_daemon` spawned directly by `initproc`; `edr_admin` is restricted to the root console `sh` (providing `edr-mode <enforce|hold>` and `edr-release <pid>` built-ins) and is never inherited across `fork()`. A one-shot `spawned_by_init` flag (set only when `initproc` calls `kfork()` and consumed on `kexec()`) blocks reparented orphans from escalating via `exec("/sh")` or `exec("/edr_daemon")`.
+* **3-Tier Containment with Lineage Tracking (`edr_root_pid`)**:
+  * **Tier 1 (Fork Rate)**: Detects 6 forks within an adaptive window (`8` ticks idle, tightening down to `4` ticks under legitimate whitelisted EMA load); escalates from `WARN` to full-lineage `QUARANTINED` after 2 bursts.
+  * **Tier 2 (Lineage Volume)**: Tracks `edr_root_pid` across `fork()`, `reparent()`, and untrusted `exec()`, immediately quarantining any lineage reaching `16` live processes—defeating both binary-tree and orphan-reparent bombs.
+  * **Tier 3 (Global PID Pressure)**: Two-stage system-wide limiter (`48` WARN + fork denial, `56` hard quarantine) against distributed multi-lineage attacks.
+* **Blocking Telemetry & Tamper-Resistant `/edr.log`**: Monotonic 64-bit sequence-numbered ring buffer (`64` entries, `sleep`/`wakeup` delivery, overflow tracking via `alerts_dropped`); atomic `O_APPEND` writes in `filewrite()`, `/edr.log` -> `/edr.log.1` rotation, inode and pre-open/reboot path checks (`sys_open`, `sys_link`, `sys_unlink`) blocking untrusted write/create/truncate/unlink/hardlink, and kernel `sys_kill()` protection for `initproc` and `edr_daemon`.
+* **Quarantine Watchdog**: CPU 0 force-kills processes stranded in quarantine past `120` ticks so leaked proc slots recover even if the daemon is unavailable.
 
 ---
 
-## 📊 Comparative Performance Benchmarks
+## Performance Benchmarks (`-smp 3`, QEMU TCG)
 
-Measured automatically by the CI benchmark job (5 runs per cell, median ± stdev,
-`-smp 3`, see `benchmark_results.csv` artifact):
+Measured across 5 independent runs per scheduler mode on QEMU RISC-V (`-smp 3`, `128M` RAM, host TCG emulation; see `scripts/test-xv6.py benchmark`, generated via `make test-benchmark`):
 
-| Metric | MLFQ Scheduler | Round-Robin Baseline |
-| :--- | :---: | :---: |
-| **CPU-bound Throughput (4 workers, median)** | 17 ticks | 17 ticks |
-| **Interactive Response w/ background load (median)** | **2 ticks** | 8 ticks |
-
-Interpretation: MLFQ matches RR on raw CPU-bound throughput while making an
-interactive task under contention **~4x more responsive**.
+| Metric | MLFQ (median, min–max, stdev) | Round-Robin (median, min–max, stdev) | Comparison |
+| :--- | :---: | :---: | :---: |
+| **CPU-bound throughput** (`bench_rr`, 4 workers) | **8 ticks** (`8–8`, ±0.00) | 8 ticks (`8–9`, ±0.45) | Matches RR throughput |
+| **Interactive response / iter** (`bench_int`, 6 background workers, `sleep(2)`) | **2.0 ticks** (`2.0–2.4`, ±0.18) | 6.3 ticks (`4.5–6.5`, ±0.86) | **~3.15× faster response** |
+| **Extra dispatch latency** (across 15 wakeups) | **0 ticks** (`0–6`, ±2.68) | 65 ticks (`38–68`, ±12.86) | Eliminates contention stall |
 
 ---
 
-## 🛠️ Quickstart Guide
+## Quickstart
 
-### 🐳 Option A: 1-Click Setup with Docker (Recommended)
-
-No local RISC-V toolchain installation required!
+### Option A: Docker (Ubuntu 24.04 + RISC-V Toolchain + QEMU)
 
 ```bash
-# Clone repository
 git clone https://github.com/Boy1Lane/xv6-edr-mlfq.git
 cd xv6-edr-mlfq
 
-# Launch interactive environment inside container
-docker compose -f docker/docker-compose.yml run xv6-dev
+# Interactive container shell
+docker compose -f docker/docker-compose.yml run --rm xv6-dev
 
-# Inside Docker container:
-make qemu
+# Or execute the unit + QEMU verification suite directly in Docker
+make docker-test
 ```
 
-### 🐧 Option B: Native Building (Linux / WSL2)
+### Option B: Native Linux / WSL2
 
-#### Prerequisites
 ```bash
 sudo apt-get update
-sudo apt-get install -y build-essential gcc-riscv64-unknown-elf qemu-system-misc python3
-```
+sudo apt-get install -y build-essential gcc-riscv64-unknown-elf binutils-riscv64-unknown-elf \
+  qemu-system-misc clang-format perl python3 python3-matplotlib
 
-#### Build & Run
-```bash
-# Build and boot kernel with MLFQ Scheduler
+# Boot with MLFQ Scheduler (default -smp 3)
 make qemu
 
-# Build and boot kernel with Round-Robin Scheduler (for benchmarking)
+# Boot with Round-Robin Baseline
 make qemu-rr
-
-# Run full automated Python test suite
-make test
 ```
 
 ---
 
-## 🧪 Running Automated Test Suite
+## Verification & Test Targets
 
 ```bash
-# Run core system usertests
-make test-usertests
-
-# Run EDR Security Subsystem tests
-make test-edr
-
-# Run MLFQ Scheduler demotion tests
-make test-mlfq
-
-# Run False-Positive resilience tests (stressfs)
-make test-false-positive
-
-# Run admin-release (unquarantine) flow tests
-make test-unquarantine
-
-# Run Global Pressure limiter tests (P2)
-make test-global-pressure
-
-# Run Persistent Log tests (P2)
-make test-persistent-log
-
-# Run Performance Comparison Benchmark (5 runs/cell, stats + CSV artifact)
-make test-benchmark
+make test-unit            # Host C unit tests: FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256, ct_memcmp
+make test                 # Host unit tests + full QEMU security/scheduler suite
+make test-edr             # Classic rapid fork-bomb detection & quarantine (multitest)
+make test-evasion         # Binary-tree & orphan-reparent evasion tests (bomb_tree, bomb_orphan)
+make test-security        # Boot HMAC check, privilege separation, orphan sh, daemon & /edr.log protection (spoof_test)
+make test-mlfq            # Q0->Q2 demotion, cycle-accurate anti-gaming (mlfq_gamer), aging (mlfq_aging)
+make test-false-positive  # Legitimate I/O & paced multi-process load (stressfs, legit_load)
+make test-unquarantine    # Hold-mode policy + root-shell edr-release flow (bomb)
+make test-global-pressure # Distributed multi-lineage PID pressure limiter (pressure)
+make test-persistent-log  # /edr.log persistence across QEMU reboot without fs.img reset
+make test-usertests       # Core MIT xv6 regression suite (usertests -q)
+make test-benchmark       # 5-run MLFQ vs RR benchmark (generates benchmark_results.csv & plot)
+make fmt-check            # Verify clang-format compliance across all owned C/H sources
 ```
 
 ---
 
-## 📂 Project Repository Structure
+## Threat Model & Honest Non-Goals
 
-```text
-xv6-edr-mlfq/
-├── .github/workflows/   # Automated CI/CD Workflows (build, tests, benchmark, lint)
-├── docker/              # Dockerfile & Docker-Compose environment
-├── docs/                # Architectural & Technical documentation (ARCHITECTURE.md)
-├── scripts/             # Python test harness + whitelist generator (gen-whitelist.sh) + verify.sh
-├── kernel/              # Core OS Kernel sources (edr.c, sha256.c, proc.c, trap.c, exec.c)
-├── user/                # Userland utilities & tests (edr_daemon, ps_monitor, unquarantine, bomb, pressure, edr_log, bench_*)
-├── mkfs/                # File system image generator
-├── Makefile             # Unified build system (MLFQ/RR modes, whitelist, fmt, docker)
-├── DESIGN.md            # Academic & Architectural Design Document
-├── CONTRIBUTING.md      # Code standards & contribution guidelines
-└── README.md            # Project Landing Documentation
-```
+`xv6-edr-mlfq` operates within the architectural constraints of MIT xv6 and is explicit about what it does and does not defend against:
+
+* **In-Scope Threats**: Unprivileged user-space DoS via rapid `fork()` floods, binary-tree and orphan-reparent tree expansion, distributed multi-lineage PID exhaustion, scheduler priority gaming (`yield()` / short `sleep()` loops), binary path spoofing (`exec` filename swaps), orphan-reparent privilege escalation (`exec("/sh")`), unprivileged daemon termination or `/edr.log` tampering, and Confused Deputy administrative unquarantine.
+* **Out-of-Scope / Non-Goals**:
+  * **No Multi-User UID / DAC / MAC Model**: Stock xv6 is single-user without kernel credentials or file permissions beyond read/write open flags; privilege separation here uses binary identity (`HMAC-SHA256`) plus direct-fork `initproc` binding (`spawned_by_init`) rather than UIDs.
+  * **Symmetric Whitelist Key vs. Hardware Root of Trust**: Build-time HMAC-SHA256 proves table integrity against accidental corruption or naive binary patching, but because the symmetric verification key resides in the kernel image, an attacker with full disk/kernel image write access outside QEMU could re-sign `kernel/whitelist.h`. Production systems require asymmetric signatures (e.g., Ed25519 public key in kernel, CI-held private key) and TPM measured boot.
+  * **QEMU TCG Timing**: Timer ticks (`1,000,000` cycles) and instruction execution run under QEMU software emulation (`-smp 3`), which reflects emulator scheduling dynamics rather than bare-metal hardware cache/bus effects.
 
 ---
 
-## 📖 Further Documentation
+## Documentation & License
 
-* [Architectural Specification (`docs/ARCHITECTURE.md`)](docs/ARCHITECTURE.md) - In-depth breakdown of MLFQ algorithms & EDR internals.
-* [Academic Design Document (`DESIGN.md`)](DESIGN.md) - Theoretical foundations and mathematical formulations.
-* [Contribution Guidelines (`CONTRIBUTING.md`)](CONTRIBUTING.md) - Code style and pull request guidelines.
-
----
-
-## 📜 License
-
-This project is open-source software licensed under the [MIT License](LICENSE).
+* [Architectural Specification](docs/ARCHITECTURE.md) — Subsystems, data structures, lock ordering, and state machines.
+* [Design Document](DESIGN.md) — Threat model, design trade-offs, benchmark evaluation, and future work.
+* [Contributing Guidelines](CONTRIBUTING.md) — Formatting, commit style, and verification checks.
+* Licensed under the [MIT License](LICENSE).

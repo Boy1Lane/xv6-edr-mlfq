@@ -1,96 +1,87 @@
-# xv6 Mini-EDR & MLFQ Scheduler - Design Document
+# Design Document: `xv6-edr-mlfq`
 
-## 1. Threat Model & Architecture
-### Threat Model
-Hệ thống xv6 Mini-EDR được thiết kế để bảo vệ hệ điều hành khỏi các tiến trình độc hại (malicious processes) ở mức user-space. Các mối đe dọa chính bao gồm:
-- **Fork Bomb (Từ chối dịch vụ - DoS):** Một tiến trình liên tục gọi `fork()` để làm cạn kiệt tài nguyên PID và bộ nhớ của hệ thống, khiến các tiến trình hợp lệ không thể chạy được.
-- **CPU Starvation:** Các tiến trình độc hại hoặc tính toán nặng (CPU-bound) chiếm dụng toàn bộ thời gian CPU, làm cho các tiến trình tương tác (I/O-bound) không thể phản hồi.
-- **Evasion & Gaming:** Các tiến trình cố gắng qua mặt bộ định thời bằng cách nhường CPU (yield) ngay trước khi hết quantum để giữ mức ưu tiên cao, hoặc cố tình che giấu hành vi rẽ nhánh (fork) thông qua mô hình phân cấp phức tạp (Process Tree).
+## 1. Threat Model & Goals
 
-### Architecture
-- **In-kernel Telemetry:** Kernel thu thập dữ liệu về tần suất `fork` (`EDR_FORK_SAMPLE` 6 forks trong `EDR_FORK_RATE_WINDOW_TICKS` 10 ticks) và cấu trúc cây tiến trình (`tree volume` vượt ngưỡng `EDR_TREE_VOLUME_THRESHOLD` 16 theo `kernel/param.h:22-24`). Nếu vi phạm các ngưỡng đã định sẵn, tiến trình sẽ bị đưa vào khu vực cách ly (Quarantine).
-- **EDR Daemon (User-space):** Thay vì xử lý logic bảo mật phức tạp trong kernel, xv6 Mini-EDR xuất các cảnh báo an ninh (Security Alerts) ra không gian người dùng thông qua system call `sys_get_security_alerts`. `edr_daemon` (chạy với cờ `edr_trusted`) đóng vai trò nhận các cảnh báo này, log ra màn hình và tiêu diệt (kill) các tiến trình vi phạm.
-- **MLFQ Scheduler:** Bộ định thời đa hàng đợi phản hồi (Multi-Level Feedback Queue) quản lý tài nguyên CPU. Các tiến trình bị Quarantine sẽ bị giam ở hàng đợi thấp nhất. MLFQ tích hợp tính năng Anti-Gaming (ngăn chặn gian lận bằng cách tính tổng thời gian chạy tích lũy `cumulative_run_time` trong mức ưu tiên hiện tại) và Priority Boost (nâng ưu tiên định kỳ sau mỗi `AGING_INTERVAL` ticks để tránh đói CPU).
+`xv6-edr-mlfq` hardens MIT's RISC-V xv6 kernel against user-space denial-of-service, privilege spoofing, and scheduler exploitation without sacrificing interactive responsiveness or breaking core OS invariants (`usertests`).
 
-## 2. Data Structures
-Các cấu trúc dữ liệu cốt lõi phục vụ bảo mật và giám sát:
+### Threats Addressed
+1. **CPU Starvation & Scheduler Gaming**: CPU-bound tasks monopolizing cores, or adversarial tasks calling `yield()` / `sleep(1)` right before each timer interrupt to reset tick counters and stay in the highest priority queue.
+2. **Fork Bombs & Tree Evasion**:
+   * Tight-loop fork bombs exhausting `NPROC` (`64`).
+   * Binary-tree bombs keeping per-process fork counts small (`<= 2` forks/process).
+   * Orphan/reparent bombs where intermediate parents exit immediately so `reparent()` moves leaves onto `initproc`, hiding tree volume from naive `parent`-pointer walks.
+   * Distributed multi-lineage bombs spanning multiple independent root processes.
+3. **Privilege Spoofing & Forensic Tampering**: Renaming or copying privileged binaries (`edr_daemon`, `usertests`), abusing trusted utilities as Confused Deputies to unquarantine attack trees, killing the EDR daemon or `init`, or truncating/unlinking `/edr.log`.
 
-- **`struct alert_entry` (kernel/types.h):**
-  Lưu trữ thông tin chi tiết về tiến trình vi phạm, bao gồm: `pid`, `parent_pid`, `reason` (mã lỗi), `reason_str` (chuỗi giải thích lý do), `tick` (thời điểm vi phạm), và `name` (tên tiến trình).
-- **`alerts[EDR_MAX_ALERTS]` (Ring Buffer):**
-  Bộ đệm vòng nằm trong không gian kernel (proc.c) lưu trữ các cảnh báo EDR. Truy cập được bảo vệ bởi spinlock `alert_lock`. Biến `alerts_dropped` theo dõi số lượng cảnh báo bị loại bỏ do tràn bộ đệm.
-- **`edr_reason_t` (kernel/proc.h):**
-  Enum chuẩn hoá các lý do Quarantine: `EDR_REASON_NONE = 0`, `EDR_REASON_FORK_RATE = 1`, `EDR_REASON_TREE_VOLUME = 2`, `EDR_REASON_GLOBAL_PRESSURE = 3`.
-- **`struct proc` extensions (kernel/proc.h):**
-  Các trường bổ sung phục vụ Telemetry và định thời:
-  - `priority`, `ticks_used`, `cumulative_run_time`, `total_runtime`: Quản lý MLFQ. Dual demotion xảy ra khi `ticks_used >= quantum` hoặc `cumulative_run_time >= quantum` (Anti-Gaming trong `kernel/trap.c:97`). Hệ thống áp dụng Aging định kỳ sau mỗi `AGING_INTERVAL` (100 ticks theo `kernel/param.h:19`).
-  - `quarantine_tick`, `fork_times`, `fork_times_idx`, `is_sandboxed`, `sandbox_reason`, `need_propagation`, `edr_trusted`, `is_whitelisted`: Quản lý EDR.
-- **`struct p_info` (kernel/pstat.h):**
-  Export trạng thái nội bộ (`total_runtime`, `is_sandboxed`, `priority`) ra user-space phục vụ cho công cụ giám sát `ps_monitor`.
+### Explicit Non-Goals
+* **Kernel Exploitation / Physical Disk Tampering**: Host-side modification of `kernel/kernel` or `fs.img` before boot is out of scope; the symmetric HMAC key in `kernel/whitelist.h` is embedded for build-time integrity verification rather than hardware-backed attestation (TPM / Ed25519).
+* **Multi-Tenant UID Isolation**: xv6 lacks Unix UIDs/GIDs and filesystem ACLs; privilege separation relies on `edr_trusted`, `edr_admin`, and `is_whitelisted` capabilities bound at `kexec()`.
 
-## 3. Justifications (Lựa chọn Thiết Kế)
-- **Hash-based Binary Trust Model (P2):**
-  Kernel không cấp đặc quyền dựa trên tên file hay thứ tự PID mà xác thực danh tính binary thông qua hàm băm SHA-256 (`hash_inode()` trong `kernel/exec.c:39-63,233`). Cờ `edr_trusted = 1` chỉ được cấp cho tiến trình khi hash của binary khớp với `WL_IDX_EDR_DAEMON`. Khi `fork()`, tiến trình con không kế thừa đặc quyền (`np->edr_trusted = 0` trong `kernel/proc.c:334`), trong khi `is_whitelisted` được kế thừa để các bộ test (`usertests`, `forktest`) hoạt động bình thường. Toàn bộ bảng whitelist được ký bảo mật tại thời điểm build (`scripts/gen-whitelist.sh:45-51`) với chữ ký `wl_signature` và được kiểm tra toàn vẹn lúc boot (`whitelist_verify()`).
-- **Locking & Deadlock Avoidance:**
-  Sử dụng `alert_lock` độc lập để bảo vệ Ring Buffer. Hàm `edr_push_alert` có thể được gọi ngay cả khi đang giữ `wait_lock` mà không gây ra vi phạm phân cấp khóa (Lock Hierarchy) hay tình trạng Deadlock.
-- **Ring Buffer for Telemetry:**
-  Sử dụng Ring Buffer giúp Kernel duy trì hiệu năng cao khi đẩy alerts và chống lại tình trạng đầy bộ nhớ do Flood Alerts.
-- **DRY Refactoring (mlfq_tick):**
-  Toàn bộ logic tính toán hết hạn Quantum và System Aging được đóng gói trong hàm `mlfq_tick()`, tái sử dụng chung cho `kerneltrap` và `usertrap`, đảm bảo độ ổn định và khả năng bảo trì.
+---
 
-## 4. Experimental Results
+## 2. Key Design Decisions & Trade-Offs
 
-### 4.1 Benchmark: MLFQ vs Round Robin
+### 2.1 Cycle-Accurate Anti-Gaming in `sched()` (`r_time()`)
+* **Problem**: Counting only timer ticks (`ticks_used`) misses CPU bursts shorter than one 100 ms tick (`TICK_CYCLES = 1,000,000`).
+* **Design**: Record `p->dispatch_time = r_time()` on dispatch in `scheduler()`, and accumulate `(r_time() - dispatch_time)` into `p->run_cycles` inside both `mlfq_tick()` and `sched()`. Both functions demote `p->priority` whenever `run_cycles >= quantum * TICK_CYCLES`.
+* **Trade-Off**: Adds two CSR `rdtime` reads per context switch (negligible on RISC-V) in exchange for catching sub-tick `sleep(1)`/`yield()` gaming while keeping genuine microsecond I/O bursts in Queue 0.
 
-Measured automatically by the CI benchmark job (5 runs per cell, median ± stdev,
-`-smp 3`, see `benchmark_results.csv` artifact sinh bởi `scripts/test-xv6.py:551-620` (BENCH_RUNS=5)):
+### 2.2 CPU-0 Global Aging & Quarantine-Aware Preemption
+* **Design**: `promote_all()` runs strictly on hart 0 inside `clockintr()` every `100` ticks (never inside `mlfq_tick()`, avoiding redundant SMP lock contention and missed aging when cores are idle at `wfi`), and skips `is_sandboxed == 2` processes. `has_higher_priority()` explicitly ignores `is_sandboxed == 2 && killed == 0` slots so quarantined processes never trigger spurious 1-tick preemptions.
 
-| Metric | MLFQ Scheduler | Round-Robin Baseline |
+### 2.3 Immutable Lineage Tracking (`edr_root_pid`)
+* **Problem**: Walking `p->parent` misses orphan bombs once `reparent()` sets `parent = initproc`, and counting per-process forks misses binary trees (`<= 2` children/node).
+* **Design**: On an untrusted process's first `kfork()` or untrusted `kexec()`, `edr_root_pid` is stamped with `p->pid` and propagated across `fork()`, surviving both `reparent()` and subsequent untrusted `exec()` calls. Tier-2 `count_lineage_processes(root_pid)` triggers immediate quarantine at `16` live processes.
+* **Trade-Off**: `count_lineage_processes()` performs an `O(NPROC)` lock-per-slot scan (`NPROC = 64`), which is simple, race-free, and fast at xv6 scale, though larger process tables (`NPROC >> 1024`) would warrant an atomic per-lineage counter struct.
+
+### 2.4 Window Tightening under Legitimate Load (Adaptive EMA)
+* **Design**: Only whitelisted (`is_whitelisted != 0`) forks increment `edr_forks_in_window`, preventing attackers from poisoning the global baseline. On window rollover, CPU 0 updates `edr_fork_ema_x100` (`alpha = 25%`) using `__atomic_exchange_n`. When legitimate fork activity rises, `edr_fork_window()` **tightens** the Tier-1 rate window from `8` ticks down toward `4` ticks (`EDR_MIN_FORK_WINDOW_TICKS`): paced legitimate callers (`delta > 4`) stay clear of `delta <= window`, while tight-loop fork bombs (`delta <= 2`) remain caught.
+
+### 2.5 Privilege Separation & Eliminating Confused Deputies
+* **Design**: Administrative and monitoring capabilities are strictly partitioned across non-inheritable roles rather than exposing shared CLI toggles or unauthenticated helper subcommands:
+  * `edr_trusted` is granted exclusively to a singleton `/edr_daemon` instance forked directly by `initproc` (`p->parent == initproc && p->spawned_by_init`).
+  * `edr_admin` backs the root console `sh` built-ins (`edr-mode <enforce|hold>`, `edr-release <pid>`) under the same direct-spawn requirement (`spawned_by_init`, consumed on `kexec()`), preventing both Confused Deputy abuse and privilege escalation via orphan reparenting (`exec("/sh")` after parent exit).
+  * Daemon respawn remains unconditionally enforced by `initproc`.
+
+### 2.6 Blocking Sequence-Numbered Telemetry Ring Buffer
+* **Design**: `alerts[64]` uses monotonic 64-bit `alert_head_seq` / `alert_tail_seq` protected by `alert_lock` and serialized across readers by `alert_read_lock` (`sleeplock`). `sys_get_security_alerts()` blocks on `sleep(&alert_head_seq, &alert_lock)` until alerts arrive, copies entries into a `kalloc()` staging page, calls `copyout()` outside spinlocks, and advances `alert_tail_seq` only on `copyout()` success.
+* **Trade-Off**: Zero polling delay (~0 ticks vs. 10-tick polling) and zero lost alerts on `copyout` failure, with strict lock ordering (`alert_read_lock -> wait_lock -> alert_lock -> tickslock -> p->lock -> edr_global_lock`).
+
+### 2.7 Inode-Protected `/edr.log` & Atomic `O_APPEND`
+* **Design**: `sys_open()` runs `itrunc()` before initializing offsets, and `filewrite()` sets `f->off = f->ip->size` under `ilock(f->ip)` whenever `f->append` is set. `edr_daemon` creates/opens `/edr.log` at boot, pinning its `(dev, inum)` (and rotated `/edr.log.1`); combined with pre-open and post-reboot `edr_is_protected_path()` checks in `sys_open()`, `sys_link()`, and `sys_unlink()`, untrusted processes cannot write, truncate, unlink, or hardlink protected logs at any point after boot.
+
+---
+
+## 3. Experimental & Verification Results (`-smp 3`)
+
+### 3.1 MLFQ vs. Round-Robin Benchmark (5 runs/cell, QEMU TCG, `-smp 3`)
+
+| Metric | MLFQ Scheduler | Round-Robin (`QUANTUM_RR=4`) |
 | :--- | :---: | :---: |
-| **CPU-bound Throughput (4 workers, median)** | 17 ticks | 17 ticks |
-| **Interactive Response w/ background load (median)** | **2 ticks** | 8 ticks |
+| **CPU-bound throughput** (`bench_rr`, 4 workers) | **8 ticks** (min `8`, max `8`, stdev `0.000`) | 8 ticks (min `8`, max `9`, stdev `0.447`) |
+| **Interactive response / iter** (`bench_int`, 6 workers, `sleep(2)`) | **2.0 ticks** (min `2.0`, max `2.4`, stdev `0.179`) | 6.3 ticks (min `4.5`, max `6.5`, stdev `0.858`) |
+| **Extra dispatch latency** (15 wakeups total) | **0 ticks** (min `0`, max `6`, stdev `2.683`) | 65 ticks (min `38`, max `68`, stdev `12.857`) |
 
-**Interpretation**: MLFQ matches RR on raw CPU-bound throughput while making an
-interactive task under contention **~4x more responsive** (5 runs, median `-smp 3`,
-kết quả chi tiết xem `README.md:80-86` và artifact `benchmark_results.csv` sinh bởi `scripts/test-xv6.py`).
+### 3.2 Security & OS Verification Matrix
 
-### 4.2 Security Detection Test Results
+| Test Suite | Coverage | Result |
+| :--- | :--- | :--- |
+| `make test-unit` | FIPS 180-4 SHA-256, RFC 4231 HMAC-SHA256, `ct_memcmp` | **PASS** |
+| `make test-edr` | Rapid fork-bomb detection & quarantine (`multitest`) | **PASS** |
+| `make test-evasion` | Binary-tree (`bomb_tree`) & orphan-reparent (`bomb_orphan`) containment | **PASS** |
+| `make test-security` | Boot HMAC banner, `unquarantine`/`edr_ctl`/`kill(1,2)` denial, `/edr.log` tamper resistance, non-init daemon & orphan `exec("/sh")` spoofing (`spoof_test`) | **PASS** |
+| `make test-mlfq` | Q0->Q2 demotion (`cpuload`), sub-tick `run_cycles` anti-gaming (`mlfq_gamer` -> Q2), CPU-0 aging (`mlfq_aging`) | **PASS** |
+| `make test-false-positive` | Concurrent FS stress (`stressfs`) + paced 10-worker load (`legit_load`) with zero alerts | **PASS** |
+| `make test-unquarantine` | Negative denial (`unquarantine 1`), `edr-mode hold`, `edr-release` lineage resumption (`bomb`) | **PASS** |
+| `make test-global-pressure` | 4 independent 12-proc lineages (`48+` live) triggering Tier-3 fork denial (`pressure`) | **PASS** |
+| `make test-persistent-log` | Alert written to `/edr.log` and verified intact across QEMU reboot | **PASS** |
+| `make test-usertests` | Core MIT xv6 OS & lazy-allocation suite (`usertests -q`) | **PASS** |
 
-| Test Case | Expected | Actual | Pass? |
-|---|---|---|---|
-| Fork bomb (multitest, 8 forks/10ticks) | Alert + Quarantine | Alert raised in <15 ticks | ✅ |
-| Legitimate I/O workload (stressfs) | No alert | No alert triggered | ✅ |
-| Whitelisted process (usertests) | No quarantine | Ran to completion | ✅ |
+---
 
-### 4.3 Known Limitations
+## 4. Future Work
 
-**L1 — Path-based Whitelist — ✅ MITIGATED (SHA-256 binary identity)**
-> Whitelist/trust giờ gắn với **hash SHA-256 của nội dung binary**, được sinh từ chính
-> build artifacts (`scripts/gen-whitelist.sh` → `kernel/whitelist.h`) và xác minh tại
-> exec-time (`kernel/exec.c`). Đổi tên binary không còn mang lại đặc quyền; sửa đổi
-> binary làm mất đặc quyền ngay lập tức. Fail-closed: binary không hash được thì
-> mặc định không whitelisted.
-
-**L2 — Single-CPU Concurrency Assumption — ✅ MITIGATED (SMP-safe atomics & locking)**
-> P2 đã chuẩn hóa mọi fast-path: `mlfq_tick()` snapshot `ticks` qua `tickslock` và
-> mọi cập nhật `p->priority`/`ticks_used` đều giữ `p->lock`; `has_higher_priority()`
-> quét proc table với `p->lock` cho từng entry; `clockintr()` dùng atomic load
-> cho `ticks`/`edr_last_window` và chỉ CPU 0 cập nhật EMA (CAS) và sweeps.
-> Hệ thống hiện mặc định `-smp 3` và đã được stress-test với `usertests` + EDR.
-
-**L3 — EDR Daemon as Single Point of Failure — ✅ MITIGATED (kernel-side timeout)**
-> Tiến trình bị QUARANTINED quá `EDR_QUARANTINE_TIMEOUT_TICKS` (120 ticks) mà daemon
-> không xử lý sẽ bị force-release bởi `edr_quarantine_timeout_sweep()` trong kernel,
-> tránh treo tài nguyên vĩnh viễn. Ngoài ra đã có `sys_unquarantine(pid)` (chỉ daemon
-> gọi được) để release hành chính toàn bộ cây tiến trình.
-
-**L4 — Threshold Empiricism — ✅ MITIGATED (adaptive threshold)**
-> Cửa sổ phát hiện fork-rate được nới động theo **EMA của hoạt động fork toàn hệ thống**
-> (`edr_fork_window()`): hệ thống bận legitimately → cửa sổ dài hơn → ít false-positive;
-> hệ thống rảnh → cửa sổ cứng 10 ticks như thiết kế ban đầu.
-
-## 5. Future Work
-
-1. **Per-CPU Run Queues & NUMA Awareness**: Migrate from a single global proc table scan to per-CPU run queues with load balancing, reducing contention on `tickslock`/`edr_global_lock` at scale.
-2. **Hardware-Rooted Attestation**: Replace the build-time HMAC whitelist with a TPM-backed key and measured boot, so the whitelist signature chain is anchored in hardware rather than a repo secret.
-3. **External SIEM Streaming**: Forward the persistent `/edr.log` in real time to an external collector (e.g., syslog/ELK) for fleet-wide correlation.
+1. **Asymmetric Whitelist Signatures & Measured Boot**: Replace the embedded symmetric HMAC key with an Ed25519 verification key in the kernel and CI-managed private signing key, backed by hardware root-of-trust attestation where available.
+2. **Per-CPU Run Queues**: Partition the global `proc[NPROC]` scan into lock-striped per-hart priority queues with work stealing to scale cleanly beyond small core counts.
+3. **Kernel Hash Caching**: Cache verified `(dev, inum)` SHA-256 digests in the inode layer with invalidation on `writei()` / `itrunc()` to eliminate redundant re-hashing on repeated `kexec()` calls.
+4. **External Log Forwarding**: Stream ring-buffer alerts over a virtualized serial/virtio-net transport for out-of-guest SIEM correlation.
