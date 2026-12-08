@@ -132,7 +132,7 @@ char*           strncpy(char*, const char*, int);
 // syscall.c
 void            argint(int, int*);
 int             argstr(int, char*, int);
-int             argaddr(int, uint64 *);
+void            argaddr(int, uint64 *);
 int             fetchstr(uint64, char*, int);
 int             fetchaddr(uint64, uint64*);
 void            syscall();
@@ -147,14 +147,17 @@ void            prepare_return(void);
 
 // edr.c
 int             is_descendant(struct proc*, struct proc*);
-int             count_live_descendants(struct proc*);
+int             count_lineage_processes(int);
 int             count_live_processes(void);
-void            edr_push_alert(struct proc*, uint8);
-void            propagate_sandbox(struct proc*);
+void            edr_push_alert(int, int, uint8, uint8, uint64, const char*);
+void            edr_quarantine_lineage(int, uint8, uint64);
 void            edr_record_system_fork(void);
 void            edr_ema_update(void);
 uint            edr_fork_window(void);
 void            edr_quarantine_timeout_sweep(void);
+int             edr_is_protected_path(const char*);
+int             edr_is_protected_inode(uint, uint);
+void            edr_register_log_inode(const char*, uint, uint);
 
 // uart.c
 void            uartinit(void);

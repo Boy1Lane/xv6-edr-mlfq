@@ -10,7 +10,6 @@ struct spinlock tickslock;
 uint ticks;
 
 extern char trampoline[], uservec[];
-extern volatile int edr_work_pending;
 extern uint edr_last_window;
 extern struct spinlock edr_global_lock;
 
@@ -32,92 +31,55 @@ trapinithart(void)
   w_stvec((uint64)kernelvec);
 }
 
-// mlfq_tick -- xử lý logic MLFQ cho một timer interrupt.
-// Gọi từ cả usertrap() và kerneltrap().
-// Không được gọi khi không có tiến trình hiện hành (p == 0).
-// Trả về 1 nếu cần yield, 0 nếu không.
-// P2: Đã chuẩn hóa cho SMP – mọi truy cập p->* đều giữ p->lock,
-// ticks được snapshot qua tickslock, has_higher_priority/promote_all
-// đều SMP-safe.
+// mlfq_tick -- handle MLFQ/RR accounting on a timer interrupt.
+// Called from usertrap() and kerneltrap(). Returns 1 if caller should yield.
 int
 mlfq_tick(void)
 {
   struct proc *p = myproc();
   int need_yield = 0;
-#if SCHED_MODE != 1
-  uint cur_ticks;
-  acquire(&tickslock);
-  cur_ticks = ticks;
-  release(&tickslock);
-#endif
 
   if(p){
-#if SCHED_MODE == 1
-    int cur_ticks_used;
+    uint64 now = r_time();
+#if SCHED_MODE != 1
+    int cur_prio = 0;
+    int demoted = 0;
+#endif
+
     acquire(&p->lock);
+    if(p->dispatch_time != 0 && now > p->dispatch_time)
+      p->run_cycles += (now - p->dispatch_time);
+    p->dispatch_time = now;
     p->ticks_used++;
     p->total_runtime++;
-    p->cumulative_run_time++;
-    cur_ticks_used = p->ticks_used;
-    release(&p->lock);
-    #define QUANTUM_RR 4
-    if(cur_ticks_used >= QUANTUM_RR){
-      acquire(&p->lock);
+
+#if SCHED_MODE == 1
+    if(p->ticks_used >= QUANTUM_RR){
       p->ticks_used = 0;
-      release(&p->lock);
+      p->run_cycles = 0;
       need_yield = 1;
     }
 #else
-    int cur_prio, cur_ticks_used, cur_cum;
-    acquire(&p->lock);
-    p->ticks_used++;
-    p->total_runtime++;
-    p->cumulative_run_time++;
-    cur_prio = p->priority;
-    cur_ticks_used = p->ticks_used;
-    cur_cum = p->cumulative_run_time;
-    release(&p->lock);
-
-    int quantum;
-    if(cur_prio == 0)      quantum = QUANTUM_0;
-    else if(cur_prio == 1) quantum = QUANTUM_1;
-    else                   quantum = QUANTUM_2;
-
-    int demoted = 0;
-    if(cur_ticks_used >= quantum){
-      acquire(&p->lock);
-      if(p->priority < 2)
+    int quantum = (p->priority == 0) ? QUANTUM_0 :
+                  (p->priority == 1) ? QUANTUM_1 : QUANTUM_2;
+    if(p->ticks_used >= quantum || p->run_cycles >= (uint64)quantum * TICK_CYCLES){
+      if(p->priority < MLFQ_LEVELS - 1)
         p->priority++;
       p->ticks_used = 0;
-      p->cumulative_run_time = 0;
-      cur_prio = p->priority;
-      release(&p->lock);
-      demoted = 1;
-      need_yield = 1;
-    } else if(cur_cum >= quantum){
-      acquire(&p->lock);
-      if(p->priority < 2)
-        p->priority++;
-      p->ticks_used = 0;
-      p->cumulative_run_time = 0;
-      cur_prio = p->priority;
-      release(&p->lock);
+      p->run_cycles = 0;
       demoted = 1;
       need_yield = 1;
     }
+    cur_prio = p->priority;
+#endif
+    release(&p->lock);
+
+#if SCHED_MODE != 1
     if(!demoted && has_higher_priority(cur_prio)){
       need_yield = 1;
     }
 #endif
   }
-
-#if SCHED_MODE != 1
-  // Aging toàn hệ thống (mỗi AGING_INTERVAL ticks)
-  if(cur_ticks % AGING_INTERVAL == 0){
-    promote_all();
-    need_yield = 1;
-  }
-#endif
 
   return need_yield;
 }
@@ -177,6 +139,8 @@ usertrap(void)
   if(which_dev == 2){
     if(mlfq_tick())
       yield();
+    if(killed(p))
+      kexit(-1);
   }
 
   prepare_return();
@@ -264,60 +228,33 @@ clockintr()
   if(cpuid() == 0){
     acquire(&tickslock);
     ticks++;
+    uint cur_ticks = ticks;
     wakeup(&ticks);
     release(&tickslock);
-  }
 
-  // Snapshot ticks for consistent view across this handler (SMP-safe)
-  uint cur_ticks = __atomic_load_n(&ticks, __ATOMIC_RELAXED);
+#if SCHED_MODE != 1
+    // Global anti-starvation priority boost every AGING_INTERVAL ticks.
+    if(cur_ticks > 0 && (cur_ticks % AGING_INTERVAL) == 0){
+      promote_all();
+    }
+#endif
 
-  // --- EDR Tier-1 Rate-based Detector (P2: SMP-safe) ---
-  // Window rollover EMA update - only CPU0 handles it, protected by edr_global_lock
-  if(cpuid() == 0){
+    // Adaptive fork-rate baseline EMA window rollover.
     uint cur_win = cur_ticks / EDR_FORK_RATE_WINDOW_TICKS;
     uint last_win = __atomic_load_n(&edr_last_window, __ATOMIC_RELAXED);
     if(cur_win != last_win){
-      // Use CAS to ensure only one updater wins if multiple harts race (when CPUS>1)
       if(__sync_bool_compare_and_swap(&edr_last_window, last_win, cur_win)){
         edr_ema_update();
       }
     }
+
+    // Last-resort quarantine watchdog sweep.
+    if(cur_ticks > 0 && (cur_ticks & 15) == 0)
+      edr_quarantine_timeout_sweep();
   }
 
-  struct proc *p = myproc();
-  if(p){
-    // Lock p to safely read fork_times ring buffer
-    acquire(&p->lock);
-    uint idx = p->fork_times_idx;
-    uint64 oldest = p->fork_times[idx];
-    release(&p->lock);
-
-    if(oldest != 0){
-      uint window = edr_fork_window();
-      if(cur_ticks - oldest <= window){
-        acquire(&p->lock);
-        // Re-check under lock to avoid race with sys_fork updating same slot
-        if(p->fork_times[p->fork_times_idx] == oldest && p->is_sandboxed == 0){
-          p->is_sandboxed = 1;
-          p->sandbox_reason = EDR_REASON_FORK_RATE;
-          p->need_propagation = 1;
-          __sync_synchronize();
-          edr_work_pending = 1;
-        }
-        release(&p->lock);
-      }
-    }
-  }
-
-  // Last-resort quarantine release (L3) - only CPU0 sweeps to avoid contention
-  if(cpuid() == 0 && (cur_ticks & 15) == 0)
-    edr_quarantine_timeout_sweep();
-  // --------------------------------------
-
-  // ask for the next timer interrupt. this also clears
-  // the interrupt request. 1000000 is about a tenth
-  // of a second.
-  w_stimecmp(r_time() + 1000000);
+  // Request the next timer interrupt (also clears pending timer IRQ).
+  w_stimecmp(r_time() + TICK_CYCLES);
 }
 
 // check if it's an external interrupt or software interrupt,

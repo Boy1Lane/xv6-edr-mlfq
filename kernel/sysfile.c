@@ -119,6 +119,26 @@ sys_fstat(void)
   return filestat(f, st);
 }
 
+static int
+caller_sandboxed(void)
+{
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  int sb = p->is_sandboxed;
+  release(&p->lock);
+  return sb == 2;
+}
+
+static int
+caller_trusted(void)
+{
+  struct proc *p = myproc();
+  acquire(&p->lock);
+  int t = p->edr_trusted;
+  release(&p->lock);
+  return t != 0;
+}
+
 // Create the path new as a link to the same inode as old.
 uint64
 sys_link(void)
@@ -126,7 +146,12 @@ sys_link(void)
   char name[DIRSIZ], new[MAXPATH], old[MAXPATH];
   struct inode *dp, *ip;
 
+  if(caller_sandboxed())
+    return -1;
   if(argstr(0, old, MAXPATH) < 0 || argstr(1, new, MAXPATH) < 0)
+    return -1;
+  int trusted = caller_trusted();
+  if(!trusted && edr_is_protected_path(new))
     return -1;
 
   begin_op();
@@ -137,6 +162,11 @@ sys_link(void)
 
   ilock(ip);
   if(ip->type == T_DIR){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+  if(!trusted && edr_is_protected_inode(ip->dev, ip->inum)){
     iunlockput(ip);
     end_op();
     return -1;
@@ -154,6 +184,8 @@ sys_link(void)
     goto bad;
   }
   iunlockput(dp);
+  if(trusted && edr_is_protected_path(new))
+    edr_register_log_inode(new, ip->dev, ip->inum);
   iput(ip);
 
   end_op();
@@ -193,7 +225,12 @@ sys_unlink(void)
   char name[DIRSIZ], path[MAXPATH];
   uint off;
 
+  if(caller_sandboxed())
+    return -1;
   if(argstr(0, path, MAXPATH) < 0)
+    return -1;
+  int trusted = caller_trusted();
+  if(!trusted && edr_is_protected_path(path))
     return -1;
 
   begin_op();
@@ -211,6 +248,11 @@ sys_unlink(void)
   if((ip = dirlookup(dp, name, &off)) == 0)
     goto bad;
   ilock(ip);
+
+  if(!trusted && edr_is_protected_inode(ip->dev, ip->inum)){
+    iunlockput(ip);
+    goto bad;
+  }
 
   if(ip->nlink < 1)
     panic("unlink: nlink < 1");
@@ -314,6 +356,13 @@ sys_open(void)
   if((n = argstr(0, path, MAXPATH)) < 0)
     return -1;
 
+  int write_intent = (omode & (O_WRONLY | O_RDWR | O_CREATE | O_TRUNC)) != 0;
+  if(write_intent && caller_sandboxed())
+    return -1;
+  int trusted = caller_trusted();
+  if(write_intent && !trusted && edr_is_protected_path(path))
+    return -1;
+
   begin_op();
 
   if(omode & O_CREATE){
@@ -335,6 +384,14 @@ sys_open(void)
     }
   }
 
+  if(write_intent && !trusted && edr_is_protected_inode(ip->dev, ip->inum)){
+    iunlockput(ip);
+    end_op();
+    return -1;
+  }
+  if(write_intent && trusted)
+    edr_register_log_inode(path, ip->dev, ip->inum);
+
   if(ip->type == T_DEVICE && (ip->major < 0 || ip->major >= NDEV)){
     iunlockput(ip);
     end_op();
@@ -349,22 +406,22 @@ sys_open(void)
     return -1;
   }
 
+  if((omode & O_TRUNC) && ip->type == T_FILE){
+    itrunc(ip);
+  }
+
   if(ip->type == T_DEVICE){
     f->type = FD_DEVICE;
     f->major = ip->major;
+    f->append = 0;
   } else {
     f->type = FD_INODE;
-    f->off = 0;
-    if(omode & O_APPEND)
-      f->off = ip->size;
+    f->append = (omode & O_APPEND) ? 1 : 0;
+    f->off = f->append ? ip->size : 0;
   }
   f->ip = ip;
   f->readable = !(omode & O_WRONLY);
   f->writable = (omode & O_WRONLY) || (omode & O_RDWR);
-
-  if((omode & O_TRUNC) && ip->type == T_FILE){
-    itrunc(ip);
-  }
 
   iunlock(ip);
   end_op();
@@ -378,6 +435,8 @@ sys_mkdir(void)
   char path[MAXPATH];
   struct inode *ip;
 
+  if(caller_sandboxed())
+    return -1;
   begin_op();
   if(argstr(0, path, MAXPATH) < 0 || (ip = create(path, T_DIR, 0, 0)) == 0){
     end_op();
@@ -395,6 +454,8 @@ sys_mknod(void)
   char path[MAXPATH];
   int major, minor;
 
+  if(caller_sandboxed())
+    return -1;
   begin_op();
   argint(1, &major);
   argint(2, &minor);
@@ -440,7 +501,7 @@ sys_exec(void)
   int i;
   uint64 uargv, uarg;
 
-  // EDR: tiến trình bị QUARANTINED không được phép thực thi chương trình mới (SMP-safe)
+  // EDR: quarantined processes cannot exec new binaries (SMP-safe)
   {
     struct proc *pp = myproc();
     acquire(&pp->lock);

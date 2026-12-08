@@ -12,22 +12,20 @@
 #include "sha256.h"
 #include "whitelist.h"
 
+extern int edr_daemon_pid;
+extern struct spinlock edr_global_lock;
+extern struct spinlock wait_lock;
+extern struct proc *initproc;
+
 static int loadseg(pde_t *, uint64, struct inode *, uint, uint);
 
 // Look up a binary hash in the generated whitelist (kernel/whitelist.h).
-// Returns the matching index, or -1 if the binary is not whitelisted.
+// Uses constant-time comparison and returns the matching index or -1.
 static int
 wl_lookup(const uint8 h[32])
 {
   for(int i = 0; i < WHITELIST_COUNT; i++){
-    int match = 1;
-    for(int j = 0; j < 32; j++){
-      if(wl_hashes[i][j] != h[j]){
-        match = 0;
-        break;
-      }
-    }
-    if(match)
+    if(ct_memcmp(wl_hashes[i], h, 32) == 0)
       return i;
   }
   return -1;
@@ -62,31 +60,19 @@ hash_inode(struct inode *ip, uint8 out[32])
   return 0;
 }
 
-// P2: verify whitelist signature generated at build time.
-// Computes SHA-256(SECRET + hex(hashes)) and compares to wl_signature.
+// Verify whitelist table integrity using RFC 2104 HMAC-SHA256.
 int
 whitelist_verify(void)
 {
-  sha256_ctx ctx;
-  sha256_init(&ctx);
-  sha256_update(&ctx, wl_secret, strlen(wl_secret));
-  for(int i = 0; i < WHITELIST_COUNT; i++){
-    for(int j = 0; j < 32; j++){
-      char hex[2];
-      hex[0] = "0123456789abcdef"[(wl_hashes[i][j] >> 4) & 0xF];
-      hex[1] = "0123456789abcdef"[wl_hashes[i][j] & 0xF];
-      sha256_update(&ctx, hex, 2);
-    }
-  }
   uint8 out[32];
-  sha256_final(&ctx, out);
-  for(int i = 0; i <32; i++){
-    if(out[i] != wl_signature[i]){
-      printf("whitelist_verify: signature mismatch at byte %d (expected %x got %x)\n", i, wl_signature[i], out[i]);
-      return -1;
-    }
+
+  hmac_sha256(wl_hmac_key, strlen(wl_hmac_key),
+              wl_hashes, sizeof(wl_hashes), out);
+  if(ct_memcmp(out, wl_signature, 32) != 0){
+    printf("whitelist_verify: HMAC-SHA256 signature mismatch\n");
+    return -1;
   }
-  printf("whitelist: %d entries verified (signed)\n", WHITELIST_COUNT);
+  printf("whitelist: %d entries verified (HMAC-SHA256)\n", WHITELIST_COUNT);
   return 0;
 }
 
@@ -134,8 +120,8 @@ kexec(char *path, char **argv)
   if(elf.magic != ELF_MAGIC)
     goto bad;
 
-  // EDR: identify the binary by content hash while the inode is locked.
-  // Fail-closed: a binary we cannot hash is simply not whitelisted.
+  // Identify the binary by content hash while the inode is locked (anti-TOCTOU).
+  // Fail-closed: a binary that cannot be hashed is treated as untrusted.
   if(hash_inode(ip, binhash) < 0)
     wlx = -1;
   else
@@ -215,23 +201,65 @@ kexec(char *path, char **argv)
     if(*s == '/')
       last = s+1;
   safestrcpy(p->name, last, sizeof(p->name));
-    
-  // EDR Authentication — hash-based (mitigates DESIGN.md L1 path spoofing).
-  // Whitelist privileges attach to the exact bytes of the binary, so renaming
-  // a whitelisted program no longer helps an attacker and modifying one
-  // revokes the privilege.
+
+  // EDR binary identity & privilege assignment (SHA-256 + lineage check).
+  // Check parent and direct init spawn before taking p->lock to respect wait_lock -> p->lock order.
+  acquire(&wait_lock);
+  acquire(&p->lock);
+  int is_init_child = (p->parent == initproc && p->spawned_by_init);
+  release(&p->lock);
+  release(&wait_lock);
+
+  uint8 wl = 0;
+  uint8 trusted = 0;
+  uint8 admin = 0;
   switch(wlx){
   case WL_IDX_INIT:
+    if(p == initproc)
+      wl = 1;
+    break;
   case WL_IDX_SH:
+    if(is_init_child){
+      wl = 1;
+      admin = 1;
+    }
+    break;
   case WL_IDX_USERTESTS:
   case WL_IDX_FORKTEST:
-    p->is_whitelisted = 1;
+    wl = 2;
+    break;
+  case WL_IDX_EDR_DAEMON:
+    if(is_init_child){
+      acquire(&edr_global_lock);
+      if(edr_daemon_pid == 0 || edr_daemon_pid == p->pid){
+        edr_daemon_pid = p->pid;
+        trusted = 1;
+      }
+      release(&edr_global_lock);
+    }
     break;
   default:
-    p->is_whitelisted = 0;
+    break;
   }
-  p->edr_trusted = (wlx == WL_IDX_EDR_DAEMON) ? 1 : 0;
-    
+
+  acquire(&p->lock);
+  if(p->edr_trusted && !trusted){
+    acquire(&edr_global_lock);
+    if(edr_daemon_pid == p->pid)
+      edr_daemon_pid = 0;
+    release(&edr_global_lock);
+  }
+  p->is_whitelisted = wl;
+  p->edr_trusted = trusted;
+  p->edr_admin = admin;
+  p->spawned_by_init = 0;
+  if(wl != 0 || trusted){
+    p->edr_root_pid = 0;
+  } else if(p->edr_root_pid == 0){
+    p->edr_root_pid = p->pid;
+  }
+  release(&p->lock);
+
   // Commit to the user image.
   oldpagetable = p->pagetable;
   p->pagetable = pagetable;

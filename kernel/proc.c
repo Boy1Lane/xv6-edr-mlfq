@@ -3,6 +3,7 @@
 #include "memlayout.h"
 #include "riscv.h"
 #include "spinlock.h"
+#include "sleeplock.h"
 #include "proc.h"
 #include "defs.h"
 
@@ -12,16 +13,17 @@ struct proc proc[NPROC];
 
 struct proc *initproc;
 
-volatile int edr_work_pending = 0;
-volatile int edr_lock = 0;
 extern uint ticks;
 
 struct alert_entry alerts[EDR_MAX_ALERTS];
 struct spinlock alert_lock;
+struct sleeplock alert_read_lock;
 struct spinlock edr_global_lock;
-int alert_head = 0;
-int alert_tail = 0;
-int alerts_dropped = 0;
+uint64 alert_head_seq = 0;
+uint64 alert_tail_seq = 0;
+uint64 alerts_dropped = 0;
+int edr_daemon_pid = 0;
+int edr_policy_mode = EDR_POLICY_ENFORCE;
 
 int nextpid = 1;
 struct spinlock pid_lock;
@@ -63,6 +65,7 @@ procinit(void)
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
   initlock(&alert_lock, "alert_lock");
+  initsleeplock(&alert_read_lock, "alert_rd");
   initlock(&edr_global_lock, "edr_global");
   for(p = proc; p < &proc[NPROC]; p++) {
       initlock(&p->lock, "proc");
@@ -137,19 +140,23 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
-  p->priority = 0;        // process mới luôn ở queue cao nhất
+  p->priority = 0;
   p->ticks_used = 0;
   p->total_runtime = 0;
+  p->run_cycles = 0;
+  p->dispatch_time = 0;
 
   for(int i = 0; i < EDR_FORK_SAMPLE; i++) p->fork_times[i] = 0;
   p->fork_times_idx = 0;
-  p->cumulative_run_time = 0;
+  p->fork_rate_strikes = 0;
   p->is_sandboxed = 0;
   p->sandbox_reason = 0;
   p->quarantine_tick = 0;
-  p->need_propagation = 0;
+  p->edr_root_pid = 0;
   p->edr_trusted = 0;
+  p->edr_admin = 0;
   p->is_whitelisted = 0;
+  p->spawned_by_init = 0;
 
   // Allocate a trapframe page.
   if((p->trapframe = (struct trapframe *)kalloc()) == 0){
@@ -181,6 +188,12 @@ found:
 static void
 freeproc(struct proc *p)
 {
+  if(p->edr_trusted){
+    acquire(&edr_global_lock);
+    if(edr_daemon_pid == p->pid)
+      edr_daemon_pid = 0;
+    release(&edr_global_lock);
+  }
   if(p->trapframe)
     kfree((void*)p->trapframe);
   p->trapframe = 0;
@@ -196,15 +209,22 @@ freeproc(struct proc *p)
   p->xstate = 0;
   p->state = UNUSED;
 
+  p->priority = 0;
+  p->ticks_used = 0;
+  p->total_runtime = 0;
+  p->run_cycles = 0;
+  p->dispatch_time = 0;
   for(int i = 0; i < EDR_FORK_SAMPLE; i++) p->fork_times[i] = 0;
   p->fork_times_idx = 0;
-  p->cumulative_run_time = 0;
+  p->fork_rate_strikes = 0;
   p->is_sandboxed = 0;
   p->sandbox_reason = 0;
   p->quarantine_tick = 0;
-  p->need_propagation = 0;
+  p->edr_root_pid = 0;
   p->edr_trusted = 0;
+  p->edr_admin = 0;
   p->is_whitelisted = 0;
+  p->spawned_by_init = 0;
 }
 
 // Create a user page table for a given process, with no user memory,
@@ -299,6 +319,17 @@ kfork(void)
   struct proc *np;
   struct proc *p = myproc();
 
+  // Snapshot parent privilege & lineage under lock before allocating child.
+  acquire(&p->lock);
+  int parent_wl = p->is_whitelisted;
+  int parent_trusted = p->edr_trusted;
+  int parent_root = p->edr_root_pid;
+  if(parent_wl == 0 && !parent_trusted && parent_root == 0){
+    parent_root = p->pid;
+    p->edr_root_pid = parent_root;
+  }
+  release(&p->lock);
+
   // Allocate process.
   if((np = allocproc()) == 0){
     return -1;
@@ -325,13 +356,13 @@ kfork(void)
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
-  // C6 hardening: do not inherit trust across fork – child is untrusted
-  // until it execs a trusted binary (exec.c sets edr_trusted by hash).
-  // is_whitelisted is kept (inherited) so whitelisted test suites like
-  // usertests/forktest can spawn children without being flagged; trust
-  // is the critical privilege that must not be transiently inherited.
-  np->is_whitelisted = p->is_whitelisted;
+  // Do not inherit self-only whitelist (init/sh), daemon trust, or admin flags.
+  // Only test-suite whitelist level 2 (usertests/forktest) propagates to children.
+  np->is_whitelisted = (parent_wl == 2) ? 2 : 0;
   np->edr_trusted = 0;
+  np->edr_admin = 0;
+  np->edr_root_pid = (parent_wl == 2) ? 0 : parent_root;
+  np->spawned_by_init = (p == initproc) ? 1 : 0;
 
   pid = np->pid;
 
@@ -398,6 +429,13 @@ kexit(int status)
   
   acquire(&p->lock);
 
+  if(p->edr_trusted){
+    acquire(&edr_global_lock);
+    if(edr_daemon_pid == p->pid)
+      edr_daemon_pid = 0;
+    release(&edr_global_lock);
+    p->edr_trusted = 0;
+  }
   p->xstate = status;
   p->state = ZOMBIE;
 
@@ -473,85 +511,66 @@ scheduler(void)
   struct cpu *c = mycpu();
 
   c->proc = 0;
-  
-  static int last_idx = 0;
 
   for(;;){
     intr_on();
-
-    // --- EDR Deferred Work ---
-    if (edr_work_pending) {
-      if (__sync_lock_test_and_set(&edr_lock, 1) == 0) {
-        if (edr_work_pending) {
-          edr_work_pending = 0;
-          
-          acquire(&wait_lock);
-          for (struct proc *pp = proc; pp < &proc[NPROC]; pp++) {
-            acquire(&pp->lock);
-            int need_prop = pp->need_propagation;
-            pp->need_propagation = 0;
-            release(&pp->lock);
-
-            if (need_prop) {
-              int count = count_live_descendants(pp);
-              if (count >= EDR_TREE_VOLUME_THRESHOLD) {
-                // Bảo vệ initproc và các tiến trình whitelisted
-                if (pp != initproc && !pp->is_whitelisted) {
-                  acquire(&pp->lock);
-                  pp->is_sandboxed = 2;
-                  pp->sandbox_reason = EDR_REASON_TREE_VOLUME;
-                  pp->quarantine_tick = ticks;
-                  release(&pp->lock);
-                  edr_push_alert(pp, 2);
-                  propagate_sandbox(pp);
-                }
-              }
-            }
-          }
-          release(&wait_lock);
-        }
-        __sync_lock_release(&edr_lock);
-      }
-    }
-    // -------------------------
-
     intr_off();
 
     int found = 0;
 
-    // Quét theo mức ưu tiên: 0 (cao) -> 1 -> 2 (thấp)
+#if SCHED_MODE == 1
+    int start = c->rr_cursor[0];
+    for(int i = 0; i < NPROC; i++){
+      int idx = (start + 1 + i) % NPROC;
+      p = &proc[idx];
+      acquire(&p->lock);
+      if(p->state == RUNNABLE && !(p->is_sandboxed == 2 && p->killed == 0)){
+        p->state = RUNNING;
+        p->dispatch_time = r_time();
+        c->proc = p;
+        c->rr_cursor[0] = idx;
+        swtch(&c->context, &p->context);
+        c->proc = 0;
+        found = 1;
+        release(&p->lock);
+        break;
+      }
+      release(&p->lock);
+    }
+#else
+    // Scan priority queues from highest (0) to lowest (MLFQ_LEVELS - 1).
     for(int pr = 0; pr < MLFQ_LEVELS; pr++){
-      for(int i = 0; i < NPROC; i++) {
-        int idx = (last_idx + 1 + i) % NPROC;
+      int start = c->rr_cursor[pr];
+      for(int i = 0; i < NPROC; i++){
+        int idx = (start + 1 + i) % NPROC;
         p = &proc[idx];
         acquire(&p->lock);
-        if(p->state == RUNNABLE && p->priority == pr) {
-
-          if (p->is_sandboxed == 2 && p->killed == 0) {
+        if(p->state == RUNNABLE && p->priority == pr){
+          if(p->is_sandboxed == 2 && p->killed == 0){
             release(&p->lock);
             continue;
           }
 
-          // Switch to chosen process
           p->state = RUNNING;
+          p->dispatch_time = r_time();
           c->proc = p;
-          last_idx = idx;
+          c->rr_cursor[pr] = idx;
           swtch(&c->context, &p->context);
 
-          // Process is done running for now
           c->proc = 0;
           found = 1;
 
           release(&p->lock);
-          goto end_scan;   // chạy xong 1 process thì thoát ra
+          goto end_scan;
         }
         release(&p->lock);
       }
     }
 
 end_scan:
-    if(found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
+#endif
+    if(found == 0){
+      // Nothing to run; halt core until next interrupt.
       asm volatile("wfi");
     }
   }
@@ -578,6 +597,24 @@ sched(void)
     panic("sched RUNNING");
   if(intr_get())
     panic("sched interruptible");
+
+  uint64 now = r_time();
+  if(p->dispatch_time != 0 && now > p->dispatch_time)
+    p->run_cycles += (now - p->dispatch_time);
+  p->dispatch_time = 0;
+
+#if SCHED_MODE != 1
+  if(p->state == SLEEPING || p->state == RUNNABLE){
+    int quantum = (p->priority == 0) ? QUANTUM_0 :
+                  (p->priority == 1) ? QUANTUM_1 : QUANTUM_2;
+    if(p->run_cycles >= (uint64)quantum * TICK_CYCLES){
+      if(p->priority < MLFQ_LEVELS - 1)
+        p->priority++;
+      p->ticks_used = 0;
+      p->run_cycles = 0;
+    }
+  }
+#endif
 
   intena = mycpu()->intena;
   swtch(&p->context, &mycpu()->context);
@@ -652,7 +689,7 @@ sleep(void *chan, struct spinlock *lk)
   // Go to sleep.
   p->chan = chan;
   p->state = SLEEPING;
-  p->ticks_used = 0; // Đặt lại để khi thức dậy có quantum đầy đủ
+  p->ticks_used = 0; // Reset so process starts with a fresh quantum after waking up
 
   sched();
 
@@ -788,32 +825,34 @@ procdump(void)
 }
 
 
-// Promote all processes to highest priority level (0)
-// C4 hardening: also zero cumulative_run_time (anti-gaming) otherwise a
-// CPU-bound proc retains inflated runtime and is immediately re-demoted.
-void promote_all(void){
+// Promote all active non-quarantined processes to priority level 0 (anti-starvation).
+void
+promote_all(void)
+{
   struct proc *p;
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    if(p->state != UNUSED){
-        p->priority = 0;
-        p->ticks_used = 0;
-        p->cumulative_run_time = 0;
+    if(p->state != UNUSED && p->state != ZOMBIE && p->is_sandboxed != 2){
+      p->priority = 0;
+      p->ticks_used = 0;
+      p->run_cycles = 0;
     }
     release(&p->lock);
   }
 }
 
-// Check if there is any runnable process with higher priority
-// P2: SMP-safe – acquire p->lock for each entry.
-int has_higher_priority(int priority) {
+// Check if any schedulable runnable process has higher priority than `priority`.
+int
+has_higher_priority(int priority)
+{
   struct proc *p;
   for(p = proc; p < &proc[NPROC]; p++){
     acquire(&p->lock);
-    int is_runnable = (p->state == RUNNABLE);
-    int pri = p->priority;
+    int eligible = (p->state == RUNNABLE) &&
+                   !(p->is_sandboxed == 2 && p->killed == 0) &&
+                   (p->priority < priority);
     release(&p->lock);
-    if(is_runnable && pri < priority){
+    if(eligible){
       return 1;
     }
   }

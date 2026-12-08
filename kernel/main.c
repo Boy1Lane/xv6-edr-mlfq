@@ -29,7 +29,7 @@ main()
     fileinit();      // file table
     virtio_disk_init(); // emulated hard disk
     if(whitelist_verify() != 0)
-      printf("warning: whitelist signature verification failed – continuing\n");
+      panic("whitelist: HMAC-SHA256 verification failed");
     userinit();      // first user process
     __sync_synchronize();
     started = 1;

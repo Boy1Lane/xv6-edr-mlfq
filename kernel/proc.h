@@ -24,6 +24,7 @@ struct cpu {
   struct context context;     // swtch() here to enter scheduler().
   int noff;                   // Depth of push_off() nesting.
   int intena;                 // Were interrupts enabled before push_off()?
+  int rr_cursor[MLFQ_LEVELS]; // Per-CPU round-robin scan cursor per queue level.
 };
 
 extern struct cpu cpus[NCPU];
@@ -79,13 +80,12 @@ struct trapframe {
   /* 280 */ uint64 t6;
 };
 
-// === EDR: Lý do cô lập tiến trình ===
-// Các giá trị này được lưu trong p->sandbox_reason
+// EDR sandbox reasons stored in p->sandbox_reason
 typedef enum {
-  EDR_REASON_NONE            = 0,  // Không bị cô lập
-  EDR_REASON_FORK_RATE       = 1,  // Tier-1: fork quá nhanh trong cửa sổ thời gian
-  EDR_REASON_TREE_VOLUME     = 2,  // Tier-2: cây tiến trình quá lớn
-  EDR_REASON_GLOBAL_PRESSURE = 3,  // P2: global PID-pressure limiter
+  EDR_REASON_NONE            = 0,
+  EDR_REASON_FORK_RATE       = 1, // Tier-1: rapid fork rate within adaptive window
+  EDR_REASON_TREE_VOLUME     = 2, // Tier-2: untrusted lineage size exceeded threshold
+  EDR_REASON_GLOBAL_PRESSURE = 3, // Tier-3: system-wide live PID pressure
 } edr_reason_t;
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
@@ -113,20 +113,26 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
-  int priority;        // Mức ưu tiên (0: Cao nhất, 1: Giữa, 2: Thấp nhất)
-  int ticks_used;      // Số tick đã chạy trong mức ưu tiên hiện tại
-  int total_runtime;   // Tổng thời gian chạy của tiến trình
 
-  // --- Security Metadata mở rộng ---
-  uint64 fork_times[EDR_FORK_SAMPLE]; // ring buffer thời điểm (tick) của N lần fork gần nhất
-  uint   fork_times_idx;              // con trỏ ghi ring buffer
-  uint   cumulative_run_time;         // tổng thời gian chạy thực tế trong hàng đợi hiện tại (Anti-Gaming)
-  uint8  is_sandboxed;                // 0 = bình thường, 1 = WARN (soft), 2 = QUARANTINED (hard)
-  uint8  sandbox_reason;              // enum lý do
-  uint64 quarantine_tick;             // thời điểm bị cô lập
-  uint8  need_propagation;            // cờ: cần lan truyền sandbox xuống cây con
-  uint8  edr_trusted;                 // EDR daemon path match
-  uint8  is_whitelisted;              // Whitelisted path (init, sh, usertests)
+  // MLFQ scheduler fields (protected by p->lock):
+  int priority;                // Queue level (0: highest, 1: medium, 2: lowest)
+  int ticks_used;              // Ticks consumed in current queue slice
+  int total_runtime;           // Lifetime timer ticks executed
+  uint64 run_cycles;           // Cycle-accurate CPU time in current queue (anti-gaming)
+  uint64 dispatch_time;        // r_time() timestamp when dispatched onto CPU
+
+  // EDR telemetry & containment metadata (protected by p->lock):
+  uint64 fork_times[EDR_FORK_SAMPLE]; // Circular timestamps of recent forks
+  uint   fork_times_idx;              // Next write slot in fork_times
+  uint8  fork_rate_strikes;           // Consecutive rapid-fork burst strikes
+  uint8  is_sandboxed;                // 0 = normal, 1 = WARN, 2 = QUARANTINED
+  uint8  sandbox_reason;              // edr_reason_t
+  uint64 quarantine_tick;             // Tick when quarantined or warned
+  int    edr_root_pid;                // Untrusted lineage root PID (survives reparent/exec)
+  uint8  edr_trusted;                 // 1 = singleton /edr_daemon started by init
+  uint8  edr_admin;                   // 1 = root console /sh started by init (non-inheritable)
+  uint8  is_whitelisted;              // 0 = none, 1 = self-only, 2 = inheritable
+  uint8  spawned_by_init;             // 1 = directly forked by initproc (not reparented); consumed on exec
 };
 
 void promote_all(void);

@@ -61,16 +61,11 @@ argint(int n, int *ip)
 
 // Retrieve an argument as a pointer.
 // Doesn't check for legality, since
-// copyin/copyout will do that.
-int
+// copyin/copyout will do that (and handle lazy pages via vmfault).
+void
 argaddr(int n, uint64 *ip)
 {
   *ip = argraw(n);
-  struct proc *p = myproc();
-  // Kiểm tra xem địa chỉ có hợp lệ trong page table không
-  if(walkaddr(p->pagetable, *ip) == 0)
-    return -1;
-  return 0;
 }
 
 // Fetch the nth word-sized system call argument as a null-terminated string.
@@ -109,6 +104,7 @@ extern uint64 sys_close(void);
 extern uint64 sys_proc_info(void);
 extern uint64 sys_get_security_alerts(void);
 extern uint64 sys_unquarantine(void);
+extern uint64 sys_edr_ctl(void);
 
 // An array mapping syscall numbers from syscall.h
 // to the function that handles the system call.
@@ -137,6 +133,7 @@ static uint64 (*syscalls[])(void) = {
 [SYS_proc_info]   sys_proc_info,
 [SYS_get_security_alerts]    sys_get_security_alerts,
 [SYS_unquarantine]           sys_unquarantine,
+[SYS_edr_ctl]                sys_edr_ctl,
 };
 
 void
