@@ -6,25 +6,21 @@ on:
   pull_request:
     branches: [ main, master ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   kernel-build:
     name: Build Kernel, Userland & Host Unit Tests
     runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - name: Checkout Codebase
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Toolchain & QEMU RISC-V
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*microsoft*
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf \
-            qemu-system-misc \
-            perl \
-            python3
+        uses: ./.github/actions/setup-xv6-toolchain
 
       - name: Run Host Crypto Unit Tests
         run: make test-unit
@@ -39,22 +35,15 @@ jobs:
 
   edr-mlfq-tests:
     name: Security & Scheduler Verification Suite
+    needs: kernel-build
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout Codebase
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Toolchain & QEMU RISC-V
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*microsoft*
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf \
-            qemu-system-misc \
-            perl \
-            python3
+        uses: ./.github/actions/setup-xv6-toolchain
 
       - name: Execute Host Crypto Unit Tests
         run: make test-unit
@@ -85,23 +74,15 @@ jobs:
 
   usertests-quick:
     name: Core OS Usertests (Quick)
+    needs: kernel-build
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
     steps:
       - name: Checkout Codebase
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Toolchain & QEMU RISC-V
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*microsoft*
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf \
-            qemu-system-misc \
-            perl \
-            python3
+        uses: ./.github/actions/setup-xv6-toolchain
 
       - name: Execute Core Usertests
         run: python3 scripts/test-xv6.py -q usertests
@@ -109,39 +90,34 @@ jobs:
   docker-build:
     name: Docker Image Build Check
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - name: Checkout Codebase
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Build Docker Image
         run: docker build -f docker/Dockerfile .
 
   benchmark:
     name: MLFQ vs RR Benchmark (stats + artifacts)
+    needs: kernel-build
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - name: Checkout Codebase
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install Toolchain & QEMU RISC-V
-        run: |
-          sudo rm -f /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*microsoft*
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
-            build-essential \
-            gcc-riscv64-unknown-elf \
-            binutils-riscv64-unknown-elf \
-            qemu-system-misc \
-            perl \
-            python3 \
-            python3-matplotlib
+        uses: ./.github/actions/setup-xv6-toolchain
+        with:
+          extra-packages: python3-matplotlib
+          cache-suffix: benchmark
 
       - name: Execute Benchmark Suite
         run: python3 scripts/test-xv6.py benchmark
 
       - name: Upload Benchmark Artifacts
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: benchmark-results
           path: |

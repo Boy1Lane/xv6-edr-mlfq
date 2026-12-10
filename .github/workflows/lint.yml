@@ -6,19 +6,27 @@ on:
   pull_request:
     branches: [ main, master ]
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   code-style-check:
     name: Codebase Formatting & Script Audit
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
 
     steps:
       - name: Checkout Codebase
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Install clang-format
         run: |
           sudo rm -f /etc/apt/sources.list.d/*azure* /etc/apt/sources.list.d/*microsoft*
-          sudo apt-get update && sudo apt-get install -y --no-install-recommends clang-format python3
+          sudo apt-get update -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true
+          sudo apt-get install -y --no-install-recommends \
+            -o Acquire::Retries=5 -o Acquire::http::Timeout=20 -o Acquire::ForceIPv4=true \
+            clang-format python3
 
       - name: Check Formatting Standards
         run: make fmt-check
